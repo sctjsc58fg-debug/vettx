@@ -39,6 +39,7 @@ COPY --from=builder /app/src/utils/poolMath.mjs ./dist/utils/poolMath.mjs
 COPY prisma ./prisma
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY scripts/*.mjs ./scripts/
+COPY scripts/schema-extra.sql ./scripts/schema-extra.sql
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh /app/scripts/seed-admin.mjs \
  && chown -R marketplace:nodejs /app
 

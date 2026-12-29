@@ -3,10 +3,12 @@ import { OrderStatus, Network, AssetCode, Prisma, Role, DepositStatus, LedgerEnt
 import prisma from '../utils/prisma.js';
 import { env } from '../config/env.js';
 import { walletService } from './wallet.service.js';
-import { chainService, paidToAddress } from './chain.service.js';
+import { chainService, netToAddress } from './chain.service.js';
 import { requirePlatformFeeWallet } from '../config/fees.js';
 import { discussionStore } from './discussion.service.js';
-import { requiredConfirmations, explorerTxUrl } from '../config/networks.js';
+import { requiredConfirmations, explorerTxUrl, poolDenominations, poolAccountName } from '../config/networks.js';
+import { decomposeAmount } from '../utils/denomBreakdown.js';
+import { screenAddress } from '../utils/screen.js';
 import { decryptField } from '../utils/cryptoField.js';
 import { decryptTotpSecret, verifyTotpCode } from '../utils/totp.js';
 import { ledgerBalanceBigInt } from '../utils/ledger.js';
@@ -55,8 +57,13 @@ async function serializableRetry<T>(fn: (tx: Prisma.TransactionClient) => Promis
   throw new ConflictError('Concurrent transaction - please retry');
 }
 function serializableCredit<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T | { duplicate: true }> {
+  // ONLY a genuine duplicate (unique idempotencyKey, P2002) may be reported
+  // as {duplicate:true}. A serialization conflict that survived every retry
+  // must THROW: returning duplicate here made the job worker mark the
+  // job/webhook PROCESSED and the deposit was silently never credited (and
+  // never retried). Throwing keeps the job FAILED/retryable instead.
   return serializableRetry(fn).catch((e: any) => {
-    if (e?.code === 'P2002' || isSerializationConflict(e)) return { duplicate: true } as T | { duplicate: true };
+    if (e?.code === 'P2002') return { duplicate: true } as T | { duplicate: true };
     throw e;
   });
 }
@@ -166,14 +173,19 @@ export class EscrowService {
       } else if (intent.kind !== 'POOL') {
         throw new ValidationError('Deposit intent is not bound to a wallet address');
       }
-      // Multi-output txs (esp. BTC payment+change): credit ONLY the sum paying the
-      // expected deposit address, never the tx total. verified.outputs is populated
-      // by the BTC/XMR verifiers; other chains report a single native transfer.
-      if (verified.outputs?.length) {
+      // Multi-output txs (esp. BTC payment+change): credit ONLY the NET inflow
+      // to the expected deposit address (outputs paying it minus inputs spent
+      // from it), never the gross outputs. A withdrawal tx pays the destination
+      // and returns change to this same address: gross outputs = payment +
+      // change, but net = -(payment+fee) — the change was already the user's
+      // balance, so crediting it again mints phantom spendable balance.
+      // verified.outputs/inputs are populated by the BTC/XMR verifiers; other
+      // chains report a single native transfer with no inputs.
+      if (verified.outputs?.length || verified.inputs?.length) {
         const expectedAddr = intent.depositAddressId ? (await tx.depositAddress.findUnique({ where: { id: intent.depositAddressId } }))?.address ?? a.toAddress : a.toAddress;
-        const paid = paidToAddress(verified, expectedAddr);
-        if (paid <= 0n) throw new ValidationError('Verified deposit has no output paying the expected deposit address');
-        a = { ...a, receivedAmount: bigintToDecimalString(paid), toAddress: expectedAddr };
+        const net = netToAddress(verified, expectedAddr);
+        if (net <= 0n) throw new ValidationError('Verified tx is not a net inflow to the expected deposit address (outputs net of inputs already spent from it)');
+        a = { ...a, receivedAmount: bigintToDecimalString(net), toAddress: expectedAddr };
       }
       if (a.confirmations < required) { await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.CONFIRMING, receivedAmount: new Prisma.Decimal(a.receivedAmount), txHash: a.txHash, confirmations: a.confirmations, explorerUrl: explorerTxUrl(a.network, a.txHash) } }); return { confirming: true, intent }; }
       if ((intent as {kind?:string}).kind === 'POOL') {
@@ -214,7 +226,8 @@ export class EscrowService {
       // withdrawal/fund attempts serialize against this snapshot.
       const balBig = await ledgerBalanceBigInt(tx, { userId: order.sellerId, asset, network: net });
       if (balBig < parseDecimalToBigInt(amt)) throw new ValidationError('Insufficient preloaded balance: have ' + bigintToDecimalString(balBig) + ' need ' + amt);
-      await ledger(tx, { orderId, userId: order.sellerId, type: LedgerEntryType.ESCROW_LOCK, account: 'escrow:' + orderId, counter: 'user:' + order.sellerId + ':available', amount: amt, asset, network: net, txRef: 'balance_lock_' + orderId, idem: 'lock-balance:' + orderId, memo: 'funded from preloaded balance' });
+      await ledger(tx, { orderId, userId: order.sellerId, type: LedgerEntryType.ESCROW_LOCK, account: 'escrow:' + orderId, counter: 'user:' + order.sellerId + ':available', amount: amt, asset, network: net, txRef: 'balance_lock_' + orderId, idem: 'lock-balance:' + orderId, memo: 'funded from preloaded balance (escrow-side record)' });
+      await ledger(tx, { orderId, userId: order.sellerId, type: LedgerEntryType.ESCROW_LOCK, account: 'user:' + order.sellerId + ':available', counter: 'escrow:' + orderId, amount: amt, asset, network: net, txRef: 'balance_lock_' + orderId, idem: 'lock-balance-debit:' + orderId, memo: 'seller available debited into escrow (balance-funded lock)' });
       await bump(tx, orderId, order.status, { status: OrderStatus.CRYPTO_LOCKED, lockedAmount: new Prisma.Decimal(amt), lockedTxHash: 'balance_lock_' + orderId, fiatExpiresAt: new Date(Date.now() + env.FIAT_EXPIRY_MINUTES * 60000) });
       return tx.order.findUniqueOrThrow({ where: { id: orderId } });
     });
@@ -226,8 +239,24 @@ export class EscrowService {
     await this.ensureWalletAccount(userId);
     const userRow = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { isBanned: true, bannedUntil: true } });
     if (userRow.isBanned || (userRow.bannedUntil && userRow.bannedUntil > new Date())) throw new ForbiddenError('Account is banned');
+    screenAddress(input.network, input.toAddress);
     const amtStr = input.amount;
     const amtBig = parseDecimalToBigInt(amtStr);
+    // MIXED BY DEFAULT (Tornado-style): every balance withdrawal decomposes
+    // into the standard fixed pool denominations, sweeps user -> shared pool
+    // hot wallet, and exits as identical fixed-amount payouts shuffled in an
+    // epoch. There is NO direct-send path from the user's own address for
+    // arbitrary amounts. A sub-smallest-denomination remainder is rejected
+    // outright -- never sent as a unique fingerprinting amount, never silently
+    // dropped.
+    const denoms = poolDenominations(input.network, input.asset);
+    if (!denoms.length) throw new ValidationError('Mixed withdrawals are not configured for ' + input.network + '/' + input.asset + ' (no fixed pool denominations)');
+    let breakdown; try { breakdown = decomposeAmount(amtStr, denoms); } catch (err) { throw new ValidationError((err as Error).message); }
+    // Bound the fan-out: one DB note+ledger pair per part. A huge amount
+    // decomposes into astronomical part counts (memory/CPU DoS); the USD
+    // caps would reject it anyway, so reject here BEFORE expanding arrays.
+    if (breakdown.parts.length > 1000) throw new ValidationError('Withdrawal amount decomposes into too many mixed parts (max 1000); withdraw in smaller tranches');
+    if (breakdown.remainder !== '0') throw new ValidationError('Mixed withdrawals must be an exact sum of fixed denominations (' + denoms.join(', ') + ' ' + input.asset + '); ' + breakdown.remainder + ' ' + input.asset + ' is below the smallest denomination and cannot be included. Withdraw ' + breakdown.total + ' minus the remainder, or top up so the amount is an exact denomination sum.');
     // Serializable tx: duplicate check first (idempotent replays never burn a TOTP code),
     // then TOTP step-up verify (consume only after all checks pass), velocity caps,
     // balance re-check, debit ledger exactly once — all before any broadcast is attempted.
@@ -241,37 +270,80 @@ export class EscrowService {
       const totp = await this.assertStepUpTx(tx, userId, input.totpCode, env.TOTP_STEP_UP_REQUIRED, 'Two-factor authentication (TOTP) is required before withdrawing funds');
       const acct = await tx.walletAccount.findUniqueOrThrow({ where: { userId } });
       if (acct.status !== 'ACTIVE') throw new ForbiddenError('Wallet account is not active');
-      // Velocity: per-transaction cap + rolling 24h cap (env caps win if tighter than row caps).
-      const txCap = parseDecimalToBigInt(env.WITHDRAWAL_TX_LIMIT);
-      if (amtBig > txCap) throw new ValidationError(`Withdrawal amount ${amtStr} exceeds per-transaction limit ${env.WITHDRAWAL_TX_LIMIT}`);
+      // Velocity: USD-DENOMINATED caps (raw coin-unit caps allowed 1,000 BTC
+      // in one shot). Converted via ASSET_USD_PRICES_JSON; unpriced assets
+      // fail closed. The rolling tally is USD across ALL assets in the
+      // window; the legacy raw-unit fields are still updated for audit.
+      const { checkWithdrawalCaps } = await import('../utils/withdrawalCaps.js');
       const now = new Date();
       const windowStart = acct.dailyWindowStart && now.getTime() - acct.dailyWindowStart.getTime() < 24 * 3600 * 1000 ? acct.dailyWindowStart : now;
       const dailySoFar = windowStart === acct.dailyWindowStart ? parseDecimalToBigInt(acct.dailyWithdrawn.toString()) : 0n;
-      const dailyCap = (() => { const envCap = parseDecimalToBigInt(env.WITHDRAWAL_DAILY_LIMIT); const rowCap = parseDecimalToBigInt(acct.dailyLimit.toString()); return rowCap > 0n && rowCap < envCap ? rowCap : envCap; })();
-      if (dailySoFar + amtBig > dailyCap) throw new ValidationError(`Withdrawal would exceed rolling 24h limit ${bigintToDecimalString(dailyCap)} (already withdrawn ${bigintToDecimalString(dailySoFar)} in window)`);
+      const usdWindowStart = acct.dailyUsdWindowStart && now.getTime() - acct.dailyUsdWindowStart.getTime() < 24 * 3600 * 1000 ? acct.dailyUsdWindowStart : now;
+      const usdSoFar = usdWindowStart === acct.dailyUsdWindowStart ? parseDecimalToBigInt(acct.dailyWithdrawnUsd.toString()) : 0n;
+      const capCheck = checkWithdrawalCaps({ asset: input.asset, amount: amtStr, dailyUsdSoFarScaled: usdSoFar });
+      if (!capCheck.ok) throw new ValidationError(capCheck.reason || 'Withdrawal exceeds USD caps');
+      const usdAmt = capCheck.usdValueScaled ?? 0n;
       const claimed = await tx.walletAccount.updateMany({
         where: { id: acct.id, version: acct.version, status: 'ACTIVE' },
-        data: { version: { increment: 1 }, dailyWithdrawn: new Prisma.Decimal(bigintToDecimalString(dailySoFar + amtBig)), dailyWindowStart: windowStart },
+        data: { version: { increment: 1 }, dailyWithdrawn: new Prisma.Decimal(bigintToDecimalString(dailySoFar + amtBig)), dailyWindowStart: windowStart, dailyWithdrawnUsd: new Prisma.Decimal(bigintToDecimalString(usdSoFar + usdAmt)), dailyUsdWindowStart: usdWindowStart },
       });
       if (claimed.count === 0) throw new ConflictError('Concurrent withdrawal - please retry');
       const _b = await ledgerBalanceBigInt(tx, { userId, asset: input.asset, network: input.network });
       if (_b < amtBig) throw new ValidationError('Insufficient balance (in-transaction recheck): have ' + bigintToDecimalString(_b) + ' need ' + amtStr);
       await this.consumeStepUpTx(tx, userId, totp);
-      const w = await tx.withdrawal.create({ data: { userId, walletAccountId: acct.id, network: input.network, asset: input.asset, amount: new Prisma.Decimal(amtStr), toAddress: input.toAddress, idempotencyKey: input.idempotencyKey } });
-      const entry = await ledger(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'withdrawal:' + w.id, amount: amtStr, asset: input.asset, network: input.network, txRef: w.id, idem: 'withdraw:' + input.idempotencyKey, memo: 'withdrawal debit (claim before broadcast)' });
-      await tx.withdrawal.update({ where: { id: w.id }, data: { ledgerRef: entry.id } });
-      await auditLog(tx, { actorId: userId, action: 'WITHDRAWAL_REQUESTED', entityType: 'Withdrawal', entityId: w.id, userId, ledgerEntryId: entry.id, amount: amtStr, asset: input.asset, network: input.network, details: { idempotencyKey: input.idempotencyKey } });
-      setImmediate(async () => { try { const jm = await import('./job.service.js'); await jm.jobService.enqueue('BROADCAST_WITHDRAWAL', { withdrawalId: w.id }); } catch {} });
-      return { withdrawal: w };
+      const w = await tx.withdrawal.create({ data: { userId, walletAccountId: acct.id, network: input.network, asset: input.asset, amount: new Prisma.Decimal(amtStr), toAddress: input.toAddress, idempotencyKey: input.idempotencyKey, mixed: true } });
+      // Mint one SWEEPING pool note per denomination part and debit the user
+      // available balance per part (pool-fund:<withdrawalId>:<i>), crediting
+      // the matching pool account -- exactly the fundFromBalance money model,
+      // so the notes are non-spendable until each on-chain user -> pool sweep
+      // lands (advanceMixedWithdrawal). No direct send is ever queued.
+      const { mintPoolNoteTx } = await import('./pool.service.js');
+      const noteIds: string[] = []; let firstEntryId: string | null = null;
+      for (let i = 0; i < breakdown.parts.length; i++) {
+        const denom = breakdown.parts[i]!;
+        const note = await mintPoolNoteTx(tx, { userId, network: input.network, asset: input.asset, denom, source: 'balance', fundKey: 'mixed-withdrawal:' + input.idempotencyKey + ':' + i, noteStatus: 'SWEEPING' });
+        const debit = await ledger(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'pool-note:' + note.id, amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund:mixed-withdrawal:' + w.id + ':' + i, memo: 'mixed withdrawal: balance to pool note (sweeping until coins reach pool hot wallet)' });
+        if (!firstEntryId) firstEntryId = debit.id;
+        await ledger(tx, { userId, type: LedgerEntryType.DEPOSIT_CREDIT, account: poolAccountName(input.network, input.asset, denom), counter: 'user:' + userId + ':available', amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund-credit:mixed-withdrawal:' + w.id + ':' + i, memo: 'pool credit from user balance (pending on-chain sweep user->pool)' });
+        noteIds.push(note.id);
+      }
+      await tx.withdrawal.update({ where: { id: w.id }, data: { ledgerRef: firstEntryId, mixingPoolNoteIds: noteIds } });
+      await auditLog(tx, { actorId: userId, action: 'WITHDRAWAL_REQUESTED', entityType: 'Withdrawal', entityId: w.id, userId, ledgerEntryId: firstEntryId ?? undefined, amount: amtStr, asset: input.asset, network: input.network, details: { idempotencyKey: input.idempotencyKey, mixed: true, parts: breakdown.parts } });
+      return { withdrawal: { ...w, mixed: true, mixingPoolNoteIds: noteIds } };
+    }).then(async (r) => {
+      // Enqueue AFTER commit: a worker must never see an uncommitted row.
+      // (serializableRetry result is the committed row; duplicate replays
+      // also enqueue harmlessly -- advanceMixedWithdrawal is idempotent.)
+      try { const jm = await import('./job.service.js'); await jm.jobService.enqueue('ADVANCE_MIXED_WITHDRAWAL', { withdrawalId: r.withdrawal.id }, 'mixed-advance:' + r.withdrawal.id); } catch {}
+      return r;
     });
   }
   /** Watcher entry: server-verify tx via ChainService, find owner+intent by address, credit once. */
-  async handleScanTransfer(t: { txHash: string; network: Network; asset: AssetCode; toAddress: string }) {
+  async handleScanTransfer(t: { txHash: string; network: Network; asset: AssetCode; toAddress: string; orderId?: string }) {
     // BTC: verify against the scanned address so multi-output txs credit exactly
     // what paid our address. Attribution starts from the exact destination address
     // row (per-user HD address; XMR per-user subaddress) — never from the amount.
     const verified = await chainService.verifyTx(t.network, t.txHash, t.asset, t.toAddress);
     if (verified.asset !== t.asset) throw new ValidationError('Asset mismatch on-chain');
+    // Pool deposits land on the SHARED pool hot wallet, whose DepositAddress
+    // row is owned by POOL_OWNER_ID ('__pool__') - there is no per-user
+    // address to attribute from. Special-case it: match the exact fixed
+    // denomination FIFO among open POOL intents for this network/asset and
+    // credit that intent's user. Without this, pool-bound coins were either
+    // rejected ('no owner') or credited to the wrong account, then spent by
+    // someone else's note. Non-denomination amounts still fail closed in
+    // creditTopUp (exact-denomination check on the matched POOL intent).
+    {
+      const { POOL_OWNER_ID } = await import('./pool.service.js');
+      const poolAddr = await prisma.depositAddress.findFirst({ where: { address: verified.toAddress, network: t.network, userId: POOL_OWNER_ID } });
+      if (poolAddr) {
+        const { matchIncoming } = await import('../utils/tierMatch.js');
+        const openPool = await prisma.depositIntent.findMany({ where: { network: t.network, asset: t.asset, kind: 'POOL', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, orderBy: { createdAt: 'asc' }, take: 100 });
+        const matchedPool = matchIncoming(openPool as never, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: '' });
+        if (!matchedPool) throw new ValidationError('Pool deposit does not match any open pool intent denomination');
+        return this.creditTopUp({ userId: (matchedPool as { userId: string }).userId, txHash: t.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: matchedPool.id });
+      }
+    }
     const addrRow = await prisma.depositAddress.findFirst({ where: { address: verified.toAddress, network: t.network } });
     // Resolve owner by exact address first; fall back to any address row for this user/network (shared-address model).
     const ownerRow = addrRow ?? await prisma.depositAddress.findFirst({ where: { address: verified.toAddress } });
@@ -280,7 +352,11 @@ export class EscrowService {
     const now = new Date();
     const intents = await prisma.depositIntent.findMany({ where: { userId, network: t.network, asset: t.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], ...(ownerRow ? { depositAddressId: ownerRow.id } : {}) }, orderBy: { createdAt: 'asc' }, take: 100 });
     const { matchIncoming } = await import('../utils/tierMatch.js');
+    // No intendedOrderId: scanner deposits can never fund escrow by amount
+    // coincidence (1 ETH top-up vs waiting 1 ETH order). Order funding
+    // requires the explicit setupOrder intent + webhook orderId path.
     const matched = matchIncoming(intents as never, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId });
+    if (t.orderId) { const om = matchIncoming(intents as never, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId, intendedOrderId: t.orderId }); if (om?.orderId) return this.processVerifiedDeposit({ orderId: om.orderId as string, txHash: t.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress }); }
     if (matched?.orderId) return this.processVerifiedDeposit({ orderId: matched.orderId as string, txHash: t.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress });
     return this.creditTopUp({ userId, txHash: t.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: matched?.id });
   }
@@ -308,6 +384,11 @@ export class EscrowService {
   }
   /** Broadcast one pending withdrawal from the owner's derived wallet (real signing). */
   async broadcastWithdrawal(withdrawalId: string) {
+    // MIXED rows never direct-send: coins exit only via fixed-denomination
+    // pool payouts broadcast from the shared hot wallet. Redirect to the
+    // pool driver (idempotent sweep + payout claim + epoch trigger).
+    const mw = await prisma.withdrawal.findUnique({ where: { id: withdrawalId }, select: { mixed: true } });
+    if (mw?.mixed) { const { poolService } = await import('./pool.service.js'); return poolService.advanceMixedWithdrawal(withdrawalId); }
     // CLAIM-FIRST pattern: never broadcast while the row is still PENDING.
     // 1) Atomically claim PENDING -> BROADCAST inside a short DB transaction.
     // 2) Broadcast OUTSIDE any DB transaction (never hold locks across RPC).
@@ -329,6 +410,7 @@ export class EscrowService {
         // Do NOT re-broadcast; return so caller/reconciler can handle.
         return { alreadyDone: true as const, withdrawal: w, stuckBroadcast: true as const };
       }
+      if (w.mixed) throw new ValidationError('Mixed withdrawal must exit via the pool (advanceMixedWithdrawal), never a direct send');
       const updated = await tx.withdrawal.updateMany({
         where: { id: withdrawalId, status: 'PENDING' },
         data: { status: 'BROADCAST', broadcastClaimedAt: new Date(), broadcastAttempts: { increment: 1 } },
@@ -361,12 +443,40 @@ export class EscrowService {
       });
       txHash = sent.txHash;
     } catch (err) {
-      // The broadcast definitively failed (signer/client error before any
-      // txHash exists). Reverse the claim debit exactly once in the same step
-      // that marks FAILED -- otherwise the reconciler never revisits FAILED
-      // rows and the user's balance stays debited forever.
+      // A throw does NOT prove "definitely not sent": the signer/RPC call can
+      // time out AFTER the tx landed on-chain. Reversing the debit here would
+      // restore spendable balance for coins that already left, and a second
+      // withdrawal (or pool note) would spend them again. So: discover first.
+      //  - Found on-chain -> record it CONFIRMED; never reverse.
+      //  - Positively not sent (discovery ran and found nothing, and the
+      //    signer reports a definite no-broadcast failure) -> reverse once.
+      //  - Discovery cannot prove either way (unsupported chain / RPC down)
+      //    -> leave the row BROADCAST (debit stays claimed) for the
+      //    reconciler; NEVER reverse on uncertainty.
       const reason = (err instanceof Error ? err.message : 'broadcast failed').slice(0, 500);
-      await this.failWithdrawalWithReversal(withdrawalId, reason).catch(() => undefined);
+      const discovered = await walletService.discoverOutgoingTx({
+        userId: claimed.withdrawal.userId, network: claimed.withdrawal.network, asset: claimed.withdrawal.asset,
+        amount: claimed.withdrawal.amount.toString(), toAddress: claimed.withdrawal.toAddress,
+        after: claimed.withdrawal.broadcastClaimedAt ?? claimed.withdrawal.createdAt,
+      }).catch(() => null);
+      if (discovered) {
+        const w = await prisma.withdrawal.update({ where: { id: withdrawalId }, data: { status: 'CONFIRMED', txHash: discovered } });
+        await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'WITHDRAWAL_DISCOVERED_AFTER_ERROR', entityType: 'Withdrawal', entityId: withdrawalId, userId: claimed.withdrawal.userId, amount: claimed.withdrawal.amount.toString(), asset: claimed.withdrawal.asset, network: claimed.withdrawal.network, details: { txHash: discovered, sendError: reason.slice(0, 300) } }).catch(() => undefined);
+        return { withdrawal: w };
+      }
+      const definite = walletService.isDefiniteNoBroadcast(err);
+      if (definite) {
+        // Signer positively refused before any broadcast (bad address, amount
+        // over the signer ceiling, insufficient funds at sign time, ...):
+        // reversing the claim debit exactly once is safe.
+        await this.failWithdrawalWithReversal(withdrawalId, reason).catch(() => undefined);
+      } else {
+        // Unknown outcome: keep BROADCAST + debit claimed; reconciler retries
+        // discovery. Throwing marks the job retryable (backoff), which is the
+        // safe outcome -- a retry re-enters here, sees BROADCAST/no-hash, and
+        // does NOT re-broadcast (claim-first), it only re-discovers.
+        await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'WITHDRAWAL_BROADCAST_UNKNOWN', entityType: 'Withdrawal', entityId: withdrawalId, userId: claimed.withdrawal.userId, amount: claimed.withdrawal.amount.toString(), asset: claimed.withdrawal.asset, network: claimed.withdrawal.network, details: { reason: reason.slice(0, 300) } }).catch(() => undefined);
+      }
       throw err;
     }
 
@@ -386,6 +496,8 @@ export class EscrowService {
       const batch = await tx.settlementBatch.create({ data: { network, asset, memo } });
       let total = 0n; let count = 0; const items: Array<{ id: string; userId: string; amount: string; toAddress: string }> = [];
       for (const wid of withdrawalIds) {
+        const w0 = await tx.withdrawal.findFirst({ where: { id: wid } });
+        if (w0?.mixed) throw new ValidationError('Mixed withdrawals settle via the privacy pool epoch, not staff direct-send batches: ' + wid);
         const w = await tx.withdrawal.findFirst({ where: { id: wid, network, asset, status: 'PENDING', batchId: null } });
         if (!w) throw new ValidationError('Withdrawal not settleable: ' + wid);
         total += parseDecimalToBigInt(w.amount.toString()); count++;
@@ -502,11 +614,12 @@ export class EscrowService {
       if(!intent) throw new ValidationError('No deposit intent for order');
       const expectedAddress = intent.depositAddressId ? await tx.depositAddress.findUnique({where:{id:intent.depositAddressId}}) : null;
       if (!expectedAddress || expectedAddress.network !== args.network || expectedAddress.asset !== args.asset) throw new ValidationError('Order escrow address/network/asset mismatch');
-      // Multi-output txs: credit only what pays THIS order's escrow address and
-      // recompute underpayment against that figure.
-      if (verified.outputs?.length) {
-        const paid = paidToAddress(verified, expectedAddress.address);
-        if (paid <= 0n) throw new ValidationError('Verified deposit has no output paying the order escrow address');
+      // Multi-output txs: credit only the NET inflow to THIS order's escrow
+      // address (outputs minus inputs spent from it, e.g. a self-spend's
+      // change) and recompute underpayment against that figure.
+      if (verified.outputs?.length || verified.inputs?.length) {
+        const paid = netToAddress(verified, expectedAddress.address);
+        if (paid <= 0n) throw new ValidationError('Verified tx is not a net inflow to the order escrow address (change/self-spends net out)');
         args = { ...args, receivedAmount: bigintToDecimalString(paid), toAddress: expectedAddress.address };
         underpaid = isBelow(args.receivedAmount, expected);
         fee = feeAmount(args.receivedAmount, env.ESCROW_FEE_BPS);
@@ -516,7 +629,22 @@ export class EscrowService {
       const existingLedger=await tx.escrowLedgerEntry.findUnique({where:{idempotencyKey:'deposit:'+args.network+':'+args.txHash}});
       if(existingLedger) return {duplicate:true,intent};
       const explorer=explorerTxUrl(args.network,args.txHash);
-      if(nowExpired){ await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.EXPIRED,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,explorerUrl:explorer,failureReason:'deposit window expired'}}); return {expired:true,intent}; }
+      // A late deposit is NOT confiscated. The coins already sit on a
+      // platform-held key; marking the intent EXPIRED without crediting would
+      // strand them (a ledger balance is the only way the user can ever move
+      // them). Instead the deposit is credited to the seller's AVAILABLE
+      // balance as a top-up (change left for staff: refund to sender or net
+      // against a fresh order), and the order itself is expired without
+      // touching the listing. Only when the amount is too small to confirm
+      // is it parked CONFIRMING (re-processed once confirmed) rather than
+      // credited -- expiry never blocks crediting a confirmed deposit.
+      if(nowExpired && args.confirmations>=required){
+        await ledger(tx,{orderId:args.orderId,userId:order.sellerId,type:LedgerEntryType.DEPOSIT_CREDIT,account:'user:'+order.sellerId+':available',counter:'deposit:'+args.txHash,amount:args.receivedAmount,asset:args.asset,network:args.network,txRef:args.txHash,idem:'deposit:'+args.network+':'+args.txHash,balanceAfter:args.receivedAmount,memo:'late deposit (order past depositExpiresAt) credited to seller available instead of escrow lock; coins were already on a platform key'});
+        await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.CREDITED,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,requiredConfirmations:required,explorerUrl:explorer,creditedAt:new Date(),feeAmount:new Prisma.Decimal(fee),failureReason:'late deposit: order expired, credited to available balance (not escrow)'}});
+        await tx.order.updateMany({where:{id:args.orderId,status:OrderStatus.AWAITING_DEPOSIT},data:{status:OrderStatus.EXPIRED}});
+        await auditLog(tx,{actorId:order.sellerId,action:'LATE_DEPOSIT_CREDITED_TOPUP',entityType:'Order',entityId:args.orderId,userId:order.sellerId,orderId:args.orderId,amount:args.receivedAmount,asset:args.asset,network:args.network,details:{txHash:args.txHash,expiredAt:order.depositExpiresAt}});
+        return {lateCredited:true,intent};
+      }
       if(args.confirmations<required){ await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.CONFIRMING,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,explorerUrl:explorer}}); return {confirming:true,intent}; }
       if(underpaid){ await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.UNDERPAID,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,explorerUrl:explorer,feeAmount:new Prisma.Decimal(fee),failureReason:'underpayment: received '+args.receivedAmount+' expected '+expected}});
         return {underpaid:true,intent}; }
@@ -531,7 +659,11 @@ export class EscrowService {
         if (e?.code === 'P2002') return { duplicate: true, intent };
         throw e;
       }
-      await ledger(tx,{orderId:args.orderId,userId:order.sellerId,type:LedgerEntryType.ESCROW_LOCK,account:'escrow:'+args.orderId,counter:'user:'+order.sellerId+':available',amount:args.receivedAmount,asset:args.asset,network:args.network,txRef:locked.escrowTxHash,idem:'lock:'+args.orderId+':'+args.txHash,balanceAfter:args.receivedAmount,memo:'crypto locked in escrow'});
+      await ledger(tx,{orderId:args.orderId,userId:order.sellerId,type:LedgerEntryType.ESCROW_LOCK,account:'escrow:'+args.orderId,counter:'user:'+order.sellerId+':available',amount:args.receivedAmount,asset:args.asset,network:args.network,txRef:locked.escrowTxHash,idem:'lock:'+args.orderId+':'+args.txHash,balanceAfter:args.receivedAmount,memo:'crypto locked in escrow (escrow-side record)'});
+      // Account-side debit of the seller's available balance (balances are
+      // account-side only; the row above is the escrow-side record). Without
+      // this the deposit credit would remain spendable while also locked.
+      await ledger(tx,{orderId:args.orderId,userId:order.sellerId,type:LedgerEntryType.ESCROW_LOCK,account:'user:'+order.sellerId+':available',counter:'escrow:'+args.orderId,amount:args.receivedAmount,asset:args.asset,network:args.network,txRef:locked.escrowTxHash,idem:'lock-debit:'+args.orderId+':'+args.txHash,memo:'seller available debited into escrow lock'});
       // No deposit-time fee ledger entry: the platform fee (1%, max 2%) is charged
       // exactly once at release and broadcast to the platform fee wallet (see
       // broadcastReleaseOrRollback). intent.feeAmount below records it informationally.
@@ -543,17 +675,57 @@ export class EscrowService {
   }
   async handleReorg(orderId:string, txHash:string) {
     const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    // Re-read the chain first: a webhook claim alone never reverses money.
+    // If the tx still verifies on-chain this is a false reorg report -> no-op.
+    // If verification fails (not found / reverted / insufficient confs),
+    // proceed with the reversal below. RPC outages fail closed (throw,
+    // job retries) rather than reversing on uncertainty.
+    if (env.CHAIN_PROVIDER === 'real') {
+      const intent0 = await prisma.depositIntent.findFirst({ where: { orderId, txHash } });
+      if (intent0 && intent0.status !== DepositStatus.REORGED) {
+        try {
+          const v = await chainService.verifyTx(intent0.network, txHash, intent0.asset);
+          const req = requiredConfirmations(intent0.network);
+          if (v && v.confirmations >= req) return { alreadyReorged: false, stillOnChain: true };
+        } catch (e:any) {
+          if (/not found|reverted|RPC|fetch|ECONN|ETIMEDOUT|network/i.test(String(e?.message ?? '')) && !/not found|reverted/i.test(String(e?.message ?? ''))) throw e; // outage: retry, never guess
+        }
+      }
+    }
     return prisma.$transaction(async tx=>{
       const intent=await tx.depositIntent.findFirst({where:{orderId,txHash}}); if(!intent) throw new NotFoundError('Deposit not found');
       if(intent.status===DepositStatus.REORGED) return {alreadyReorged:true};
       const amt=intent.receivedAmount?.toString()??'0';
-      // The original lock pair (DEPOSIT_CREDIT +amt, then ESCROW_LOCK -amt on
-      // user available) already nets the seller's available balance to 0 for
-      // this deposit, and the deposit has now vanished on-chain -- so
-      // available must stay 0. (Was a REVERSAL subtracting again, driving the
-      // seller to -amt.) Zero only the escrow:<order> side of the lock entry
-      // with a credit-type entry that touches no user available account.
-      await ledger(tx,{orderId,userId:intent.userId,type:LedgerEntryType.ESCROW_REFUND,account:'escrow:'+orderId,counter:'reorg:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg:'+orderId+':'+txHash,memo:'reorg reversal: deposit gone, escrow lock zeroed (seller available unchanged at 0)'});
+      // Lock pair (DEPOSIT_CREDIT +amt account=user, ESCROW_LOCK -amt
+      // account=user, ESCROW_LOCK escrow-side record) nets seller available
+      // to 0 and the deposit has now vanished on-chain. Correcting requires
+      // reversing BOTH user legs (+amt net): a REVERSAL (non-credit,
+      // account=user, -amt) would net available to -amt, so instead book
+      // ESCROW_REFUND (credit, account=user, +amt) against the lock debit
+      // is wrong too -- the precise inverse is: REVERSAL account=user
+      // counter=escrow for the lock-debit leg is ALSO wrong direction.
+      // Netting proof: before reorg available = +amt(credit) -amt(lock-debit) = 0.
+      // After vanishing deposit, the credit must be undone: book REVERSAL
+      // account=user amount=amt (non-credit: -amt) AND ESCROW_REFUND
+      // account=user amount=amt would cancel... The single correct entry:
+      // ESCROW_REFUND is a credit (+amt) -- applied to the LOCK leg it
+      // restores available to +amt, then a REVERSAL (-amt) removes the
+      // phantom deposit credit. Both legs, exactly once each (idem keys).
+      // Top-ups (no orderId) credited available directly: reverse that
+      // credit explicitly (side-aware balance nets it out). Order deposits
+      // credited available then locked it away, so the escrow-side zeroing
+      // below is the only correct move there (seller available stays 0).
+      if (!intent.orderId) {
+        await ledger(tx,{userId:intent.userId,type:LedgerEntryType.REVERSAL,account:'user:'+intent.userId+':available',counter:'reorg:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg-topup:'+txHash,memo:'reorg reversal: top-up credit reversed (tx vanished on-chain)'});
+      } else {
+        // Undo the phantom deposit credit (REVERSAL -amt on user) AND
+        // restore the lock debit (ESCROW_REFUND +amt on user): net user
+        // available change 0 relative to the pre-deposit state, escrow
+        // side zeroed by the mirror REVERSAL on the escrow account.
+        await ledger(tx,{orderId,userId:intent.userId,type:LedgerEntryType.REVERSAL,account:'user:'+intent.userId+':available',counter:'deposit:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg-credit-reversal:'+txHash,memo:'reorg reversal: phantom deposit credit undone'});
+        await ledger(tx,{orderId,userId:intent.userId,type:LedgerEntryType.ESCROW_REFUND,account:'user:'+intent.userId+':available',counter:'escrow:'+orderId,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg-lock-restore:'+txHash,memo:'reorg reversal: escrow lock debit restored to seller available'});
+        await ledger(tx,{orderId,userId:intent.userId,type:LedgerEntryType.REVERSAL,account:'escrow:'+orderId,counter:'reorg:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg:'+orderId+':'+txHash,memo:'reorg reversal: deposit gone, escrow lock zeroed'});
+      }
       await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.REORGED,failureReason:'reorged out'}});
       if(order.status===OrderStatus.CRYPTO_LOCKED||order.status===OrderStatus.FIAT_SENT) await tx.order.update({where:{id:orderId},data:{reorgFlag:true,status:OrderStatus.AWAITING_DEPOSIT,lockedAmount:null,lockedTxHash:null}});
       else await tx.order.update({where:{id:orderId},data:{reorgFlag:true}});
@@ -564,7 +736,18 @@ export class EscrowService {
     const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
     if(actor.id!==order.buyerId) throw new ForbiddenError('Buyer marks fiat sent after crypto locked');
     if(order.status!==OrderStatus.CRYPTO_LOCKED) throw new ValidationError('Fiat can only be marked sent when CRYPTO_LOCKED (crypto locked, buyer now send the fiat)');
-    return prisma.$transaction(async tx=>{ await bump(tx,orderId,order.status,{status:OrderStatus.FIAT_SENT,fiatSentAmount:new Prisma.Decimal(input.amount.toString()),fiatReference:input.reference,fiatProofHash:input.proofHash,fiatSentAt:new Date(),autoReleaseAt:env.AUTO_RELEASE_DEFAULT?new Date(Date.now()+env.FIAT_EXPIRY_MINUTES*60000):null}); return tx.order.findUniqueOrThrow({where:{id:orderId}}); });
+    // Auto-release armed? Then the buyer's unverified claim must never be
+    // the sole trigger: require (a) a fiat amount covering the locked
+    // crypto's snapshot fiat value (within tolerance) AND (b) a proof hash.
+    // Without full coverage/proof the order still goes FIAT_SENT (seller can
+    // confirm or dispute) but autoReleaseAt stays null -- no timed release.
+    const autoArmed = env.AUTO_RELEASE_DEFAULT;
+    const lockedFiat = order.fiatPriceSnapshot && order.lockedAmount ? (() => { try { return new Prisma.Decimal(order.lockedAmount!.toString()).times(order.fiatPriceSnapshot!.toString()); } catch { return null; } })() : null;
+    const claimAmt = (() => { try { return new Prisma.Decimal(input.amount.toString()); } catch { return null; } })();
+    const covers = !!(lockedFiat && claimAmt && claimAmt.gte(lockedFiat.times(0.99)));
+    const hasProof = !!input.proofHash;
+    const armAuto = autoArmed && covers && hasProof;
+    return prisma.$transaction(async tx=>{ await bump(tx,orderId,order.status,{status:OrderStatus.FIAT_SENT,fiatSentAmount:new Prisma.Decimal(input.amount.toString()),fiatReference:input.reference,fiatProofHash:input.proofHash,fiatSentAt:new Date(),autoReleaseAt:armAuto?new Date(Date.now()+env.FIAT_EXPIRY_MINUTES*60000):null}); return tx.order.findUniqueOrThrow({where:{id:orderId}}); });
   }
   /** Idempotency keys for the next release claim attempt (retry suffix after a rolled-back claim). */
   private async nextReleaseIdem(tx: Prisma.TransactionClient, orderId: string) {
@@ -583,7 +766,7 @@ export class EscrowService {
   private async rollbackReleaseClaim(args: { orderId: string; from: OrderStatus; to: OrderStatus; buyerId: string; sellerId: string; asset: AssetCode; network: Network; payoutAmt: string; feeStr: string; reason: string; disputeId?: string }): Promise<void> {
     await prisma.$transaction(async (tx) => {
       const reversals = await tx.escrowLedgerEntry.count({ where: { orderId: args.orderId, idempotencyKey: { startsWith: 'release-reversal:' } } });
-      await ledger(tx, { orderId: args.orderId, userId: args.buyerId, type: LedgerEntryType.REVERSAL, account: 'user:' + args.buyerId + ':available', counter: 'escrow:' + args.orderId, amount: args.payoutAmt, asset: args.asset, network: args.network, txRef: 'release_reversal_' + args.orderId, idem: `release-reversal:${args.orderId}:${reversals}`, memo: 'release claim rollback after broadcast failure: ' + args.reason.slice(0, 200) });
+      await ledger(tx, { orderId: args.orderId, userId: args.buyerId, type: LedgerEntryType.REVERSAL, account: 'escrow:' + args.orderId, counter: 'payout:' + args.orderId + ':external', amount: args.payoutAmt, asset: args.asset, network: args.network, txRef: 'release_reversal_' + args.orderId, idem: `release-reversal:${args.orderId}:${reversals}`, memo: 'release claim rollback after broadcast failure (mirrors the escrow-side claim row; buyer available was never credited): ' + args.reason.slice(0, 200) });
       if (parseDecimalToBigInt(args.feeStr) > 0n) await ledger(tx, { orderId: args.orderId, type: LedgerEntryType.ESCROW_REFUND, account: 'fees:escrow', counter: 'escrow:' + args.orderId, amount: args.feeStr, asset: args.asset, network: args.network, txRef: 'release_fee_reversal_' + args.orderId, idem: `release-fee-reversal:${args.orderId}:${reversals}`, memo: 'fee claim rollback after broadcast failure' });
       if (args.disputeId) await tx.dispute.update({ where: { id: args.disputeId }, data: { status: 'OPEN', resolution: null, resolvedById: null, resolvedAt: null } });
       await bump(tx, args.orderId, args.from, { status: args.to, releasedAt: null, releasedTxHash: null });
@@ -604,10 +787,25 @@ export class EscrowService {
       payoutTxHash = r.releaseTxHash;
     } catch (e: any) {
       const reason = e instanceof Error ? e.message : String(e);
+      // Discovery BEFORE any rollback decisions (and before any re-broadcast
+      // on retry): the claim being rolled back here is exactly what makes a
+      // retry broadcast again, so rolling back on "not found" alone -- on
+      // chains where discovery cannot run at all -- double-pays whenever the
+      // first tx actually landed. Fail closed instead:
+      //  - discovered -> the payout landed; keep the claim, proceed as paid.
+      //  - signer positively refused pre-broadcast -> safe to roll back.
+      //  - otherwise (timeout/unknown, discovery unavailable) -> DO NOT roll
+      //    back and DO NOT retry blindly: the order stays RELEASED (claimed)
+      //    and the reconciler retries discovery / the signer-idempotent
+      //    replay. Buyer is paid at most once either way.
       const discovered = await walletService.discoverOutgoingTx({ userId: args.sellerId, network: args.network, asset: args.asset, amount: args.payoutAmt, toAddress: args.toAddress, after: new Date(Date.now() - 10 * 60 * 1000) }).catch(() => null);
       if (!discovered) {
-        await this.rollbackReleaseClaim({ orderId: args.orderId, from: args.from, to: args.to, buyerId: args.buyerId, sellerId: args.sellerId, asset: args.asset, network: args.network, payoutAmt: args.payoutAmt, feeStr: args.feeStr, reason, disputeId: args.disputeId }).catch(() => undefined);
-        throw new ValidationError('Release broadcast failed; ledger claim rolled back and order restored to ' + args.to + ' for safe retry: ' + reason.slice(0, 300));
+        if (walletService.isDefiniteNoBroadcast(e)) {
+          await this.rollbackReleaseClaim({ orderId: args.orderId, from: args.from, to: args.to, buyerId: args.buyerId, sellerId: args.sellerId, asset: args.asset, network: args.network, payoutAmt: args.payoutAmt, feeStr: args.feeStr, reason, disputeId: args.disputeId }).catch(() => undefined);
+          throw new ValidationError('Release broadcast definitively did not send; ledger claim rolled back and order restored to ' + args.to + ' for safe retry: ' + reason.slice(0, 300));
+        }
+        await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'RELEASE_BROADCAST_UNKNOWN', entityType: 'Order', entityId: args.orderId, userId: args.buyerId, orderId: args.orderId, amount: args.payoutAmt, asset: args.asset, network: args.network, details: { reason: reason.slice(0, 300) } }).catch(() => undefined);
+        throw new Error('Release broadcast outcome UNKNOWN (send error, on-chain discovery unavailable/inconclusive); claim KEPT and order left RELEASED for reconciliation discovery before any re-broadcast -- refusing to roll back into a blind retry: ' + reason.slice(0, 240));
       }
       payoutTxHash = discovered;
     }
@@ -655,7 +853,7 @@ export class EscrowService {
       await prisma.$transaction(async (tx) => {
         const totp = await this.assertStepUpTx(tx, actor.id, input.totpCode, env.TOTP_STEP_UP_ON_RELEASE, 'Seller TOTP step-up is required to confirm fiat receipt and release escrow');
         const idem = await this.nextReleaseIdem(tx, orderId);
-        await ledger(tx, { orderId, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE, account: 'user:' + order.buyerId + ':available', counter: 'escrow:' + orderId, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'release_claim_' + orderId, idem: idem.idem, memo: 'escrow release net of platform fee (claim before broadcast)' });
+        await ledger(tx, { orderId, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE, account: 'escrow:' + orderId, counter: 'payout:' + orderId + ':external', amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'release_claim_' + orderId, idem: idem.idem, memo: 'escrow release net of platform fee to buyer EXTERNAL payout address (claim before broadcast; deliberately NOT credited to buyer available — the on-chain broadcast IS the payment, crediting available too would double-pay)' });
         if(parseDecimalToBigInt(feeStr)>0n) await ledger(tx, { orderId, type: LedgerEntryType.FEE, account: 'fees:escrow', counter: 'escrow:' + orderId, amount: feeStr, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'release_fee_' + orderId, idem: idem.feeIdem, memo: 'platform fee deducted at release' });
         await this.consumeStepUpTx(tx, actor.id, totp);
         await auditLog(tx, { actorId: actor.id, actorRole: actor.role, action: 'RELEASE_CLAIMED', entityType: 'Order', entityId: orderId, userId: order.buyerId, orderId, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, details: { idem: idem.idem } });
@@ -726,7 +924,7 @@ export class EscrowService {
         const idem = await this.nextReleaseIdem(tx, order.id);
         await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
         await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
-        await ledger(tx, { orderId: order.id, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE, account: 'user:' + order.buyerId + ':available', counter: 'escrow:' + order.id, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_release_claim_' + order.id, idem: idem.idem, memo: 'dispute resolution release to buyer' });
+        await ledger(tx, { orderId: order.id, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE, account: 'escrow:' + order.id, counter: 'payout:' + order.id + ':external', amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_release_claim_' + order.id, idem: idem.idem, memo: 'dispute resolution release to buyer EXTERNAL payout address (claim before broadcast; deliberately NOT credited to buyer available — the on-chain broadcast IS the payment)' });
         if (parseDecimalToBigInt(feeStr) > 0n) {
           await ledger(tx, { orderId: order.id, type: LedgerEntryType.FEE, account: 'fees:escrow', counter: 'escrow:' + order.id, amount: feeStr, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_release_fee_' + order.id, idem: idem.feeIdem, memo: 'platform fee at dispute release' });
         }
@@ -765,19 +963,34 @@ export class EscrowService {
     throw new ValidationError('Unsupported dispute outcome: ' + String(outcome));
   }
   /**
-   * Cancel an unfinished order. If crypto is locked (CRYPTO_LOCKED/FIAT_SENT), the locked
-   * amount is returned to the seller: the funds never left the seller's custodial deposit
-   * address, so this is a ledger unlock (ESCROW_REFUND credit to seller available,
-   * idem cancel-refund:<orderId>) — no broadcast and no platform fee. Orders in DISPUTED
-   * must be resolved through the dispute flow (staff decides the outcome).
+   * Cancel an unfinished order. Before fiat is claimed sent, cancelling a
+   * CRYPTO_LOCKED order returns the locked amount to the seller: the funds
+   * never left the seller's custodial deposit address, so this is a ledger
+   * unlock (ESCROW_REFUND credit to seller available, idem
+   * cancel-refund:<orderId>) — no broadcast and no platform fee.
+   *
+   * Once the buyer has marked FIAT_SENT, NEITHER party may cancel. Fiat
+   * payment happens off-platform and is not verified by the chain, so a
+   * seller-side cancel would let the seller keep both the fiat and the
+   * crypto (coins never left the seller's address; nothing is broadcast on
+   * cancel) and force the buyer into a dispute race. From FIAT_SENT only a
+   * dispute can move the crypto — or the normal paths: seller
+   * confirmFiatReceived release, or auto-release after the timer.
    */
   async cancelOrder(orderId:string, actor:Actor) {
     const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
     const role=partyRole(order,actor); if(!role||role==='staff') throw new ForbiddenError('Order party required to cancel');
     if([OrderStatus.COMPLETED,OrderStatus.CANCELLED,OrderStatus.RELEASED,OrderStatus.EXPIRED].includes(order.status as never)) throw new ValidationError('Terminal order');
     if(order.status===OrderStatus.DISPUTED) throw new ValidationError('Order is in dispute; staff resolution decides the outcome');
-    const lockedAmt = (order.status===OrderStatus.CRYPTO_LOCKED||order.status===OrderStatus.FIAT_SENT) ? (order.lockedAmount??order.expectedCryptoAmount)?.toString() : undefined;
+    if(order.status===OrderStatus.FIAT_SENT) throw new ValidationError('Order is FIAT_SENT: neither party can cancel after the buyer has marked fiat sent. If the fiat did not arrive, open a dispute — staff decides where the locked crypto goes');
+    const lockedAmt = (order.status===OrderStatus.CRYPTO_LOCKED) ? (order.lockedAmount??order.expectedCryptoAmount)?.toString() : undefined;
     return prisma.$transaction(async tx=>{
+      // Re-check under the transaction: bump() below is status-conditional,
+      // so a concurrent markFiatSent (CRYPTO_LOCKED -> FIAT_SENT) between the
+      // read above and this tx makes the bump fail and rolls the refund back.
+      // The fresh read keeps the FIAT_SENT refusal explicit either way.
+      const fresh = await tx.order.findUnique({where:{id:orderId}});
+      if(fresh && fresh.status===OrderStatus.FIAT_SENT) throw new ValidationError('Order is FIAT_SENT: neither party can cancel after the buyer has marked fiat sent. If the fiat did not arrive, open a dispute — staff decides where the locked crypto goes');
       if(lockedAmt && order.escrowAsset && order.escrowNetwork && parseDecimalToBigInt(lockedAmt)>0n){
         await ledger(tx,{orderId,userId:order.sellerId,type:LedgerEntryType.ESCROW_REFUND,account:'user:'+order.sellerId+':available',counter:'escrow:'+orderId,amount:lockedAmt,asset:order.escrowAsset as AssetCode,network:order.escrowNetwork as Network,txRef:'cancel_refund_'+orderId,idem:'cancel-refund:'+orderId,memo:'order cancelled before completion: locked crypto returned to seller'});
         await auditLog(tx,{actorId:actor.id,actorRole:actor.role,action:'ORDER_CANCELLED_REFUND',entityType:'Order',entityId:orderId,userId:order.sellerId,orderId,amount:lockedAmt,asset:order.escrowAsset as AssetCode,network:order.escrowNetwork as Network,details:{fromStatus:order.status}});
@@ -812,6 +1025,10 @@ export class EscrowService {
     if (!order) return null;
     if (order.status !== OrderStatus.FIAT_SENT) return { skipped: true, reason: 'not FIAT_SENT' };
     if (!order.autoReleaseAt || order.autoReleaseAt > new Date()) return { skipped: true, reason: 'timer not reached' };
+    // Defence in depth: even if a legacy row armed the timer without proof,
+    // never auto-release on an unverified/under-covering fiat-sent claim.
+    if (!order.fiatProofHash) return { skipped: true, reason: 'no fiat proof hash; seller confirmation or dispute required' };
+    if (order.fiatPriceSnapshot && order.lockedAmount && order.fiatSentAmount) { const cover = new Prisma.Decimal(order.fiatSentAmount.toString()); const want = new Prisma.Decimal(order.lockedAmount.toString()).times(order.fiatPriceSnapshot.toString()).times(0.99); if (cover.lt(want)) return { skipped: true, reason: 'fiat-sent amount does not cover locked value; seller confirmation or dispute required' }; }
     if (!order.buyerPayoutAddress) throw new ValidationError('No buyer payout address for auto-release');
     const grossAmt = (order.lockedAmount ?? order.expectedCryptoAmount)!.toString();
     const feeStr = feeAmount(grossAmt, env.ESCROW_FEE_BPS);
@@ -826,10 +1043,10 @@ export class EscrowService {
         const idem = await this.nextReleaseIdem(tx, orderId);
         await ledger(tx, {
           orderId, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE,
-          account: 'user:' + order.buyerId + ':available', counter: 'escrow:' + orderId,
+          account: 'escrow:' + orderId, counter: 'payout:' + orderId + ':external',
           amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network,
           txRef: 'auto_release_claim_' + orderId, idem: idem.idem,
-          memo: 'auto-release net of platform fee (claim before broadcast)',
+          memo: 'auto-release net of platform fee to buyer EXTERNAL payout address (claim before broadcast; deliberately NOT credited to buyer available — the on-chain broadcast IS the payment)',
         });
         if (parseDecimalToBigInt(feeStr) > 0n) {
           await ledger(tx, {
@@ -888,6 +1105,45 @@ export class EscrowService {
    *    mark FAILED and reverse the ledger debit exactly once. Never re-broadcasts blindly.
    * 4) Stale CONFIRMING deposit intents -> FAILED (no credit was given).
    */
+  /**
+   * Reorg watcher sweep: re-verify every recently credited deposit tx
+   * against the canonical chain. A tx that no longer resolves (reorged out,
+   * reverted, or dropped below required confirmations) is reversed via
+   * handleReorg (which re-reads the chain itself). RPC failures skip that
+   * tx this sweep -- never reverse on uncertainty.
+   */
+  async sweepReorgedDeposits(limit = 100) {
+    if (env.CHAIN_PROVIDER !== 'real') return { checked: 0, reorged: 0, skipped: 0 };
+    const recent = await prisma.depositIntent.findMany({
+      where: { status: DepositStatus.CREDITED, txHash: { not: null }, creditedAt: { gte: new Date(Date.now() - 7 * 24 * 3600 * 1000) } },
+      orderBy: { creditedAt: 'desc' }, take: limit,
+    });
+    let reorged = 0; let skipped = 0;
+    for (const intent of recent) {
+      try {
+        const v = await chainService.verifyTx(intent.network, intent.txHash!, intent.asset);
+        if (v.confirmations < requiredConfirmations(intent.network)) throw new Error('below required confirmations after reorg');
+      } catch (e:any) {
+        if (/not found|reverted|no longer|below required/i.test(String(e?.message ?? ''))) {
+          try { await this.handleReorg(intent.orderId ?? '', intent.txHash!).catch(() => undefined); } catch { skipped++; continue; }
+          // handleReorg keys by orderId; for top-ups pass a synthetic lookup via credit reversal path
+          if (!intent.orderId) { await this.handleTopUpReorg(intent.id, intent.txHash!).catch(() => undefined); }
+          reorged++;
+        } else skipped++;
+      }
+    }
+    return { checked: recent.length, reorged, skipped };
+  }
+  async handleTopUpReorg(intentId: string, txHash: string) {
+    const intent = await prisma.depositIntent.findUnique({ where: { id: intentId } });
+    if (!intent || intent.status === DepositStatus.REORGED) return { alreadyReorged: true };
+    const amt = intent.receivedAmount?.toString() ?? '0';
+    await prisma.$transaction(async (tx) => {
+      await ledger(tx,{userId:intent.userId,type:LedgerEntryType.REVERSAL,account:'user:'+intent.userId+':available',counter:'reorg:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg-topup:'+txHash,memo:'reorg watcher: top-up credit reversed (tx vanished on-chain)'});
+      await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.REORGED, failureReason: 'reorged out (watcher sweep)' } });
+    });
+    return { reorged: true };
+  }
   async reconcileStuck() {
     const results = { autoReleased: 0, stuckWithdrawals: 0, failedMarked: 0, staleIntents: 0, strandedReleases: 0 };
     const stuckCutoff = new Date(Date.now() - env.RECONCILE_STUCK_MINUTES * 60 * 1000);
@@ -924,9 +1180,23 @@ export class EscrowService {
         });
       } catch { /* rollback already applied by broadcastReleaseOrRollback; next sweep retries */ }
     }
-    // 3) Stuck broadcasts with no txHash past the stuck window.
+    // 3a) Mixed withdrawals: re-drive sweep -> payout claim for any row
+    // whose notes are still SWEEPING or payouts still QUEUED past the stuck
+    // window. Idempotent; never direct-sends. (Payouts in an epoch are
+    // handled by their BROADCAST_POOL_PAYOUT jobs / epoch sweeps.)
+    const mixedStuck = await prisma.withdrawal.findMany({
+      where: { mixed: true, status: { in: ['PENDING', 'BROADCAST'] }, updatedAt: { lt: stuckCutoff } },
+      take: 50, orderBy: { createdAt: 'asc' },
+    });
+    for (const w of mixedStuck) {
+      try { const { poolService } = await import('./pool.service.js'); await poolService.advanceMixedWithdrawal(w.id); }
+      catch { /* UNKNOWN sweeps stay claimed; next sweep retries discovery */ }
+    }
+    // 3) Stuck broadcasts with no txHash past the stuck window (legacy
+    // direct-send rows only: mixed rows are handled above and must never
+    // be discovery-reversed as if they were direct sends).
     const stuck = await prisma.withdrawal.findMany({
-      where: { status: 'BROADCAST', txHash: null, updatedAt: { lt: stuckCutoff } },
+      where: { status: 'BROADCAST', txHash: null, mixed: false, updatedAt: { lt: stuckCutoff } },
       take: 50,
     });
     for (const w of stuck) {
@@ -939,21 +1209,17 @@ export class EscrowService {
         await prisma.withdrawal.update({ where: { id: w.id }, data: { status: 'CONFIRMED', txHash: discovered } });
         continue;
       }
-      // Not on-chain: FAILED + reverse the debit exactly once (credit-type reversal).
-      await prisma.$transaction(async (tx) => {
-        const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdrawal-reversal:' + w.id } });
-        if (!already) {
-          await ledger(tx, { userId: w.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + w.userId + ':available', counter: 'withdrawal:' + w.id, amount: w.amount.toString(), asset: w.asset, network: w.network, txRef: w.id, idem: 'withdrawal-reversal:' + w.id, memo: 'reconciliation reversal of stuck withdrawal debit' });
-          const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
-          if (acct) {
-            const restored = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(w.amount.toString());
-            await tx.walletAccount.update({ where: { id: acct.id }, data: { dailyWithdrawn: new Prisma.Decimal(restored > 0n ? bigintToDecimalString(restored) : '0') } });
-          }
-        }
-        await tx.withdrawal.update({ where: { id: w.id }, data: { status: 'FAILED', failureReason: 'reconciliation: stuck BROADCAST without txHash after timeout; debit reversed' } });
-        await auditLog(tx, { actorId: 'system', actorRole: 'SYSTEM', action: 'WITHDRAWAL_RECONCILE_FAILED', entityType: 'Withdrawal', entityId: w.id, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { reversed: !already } });
-      });
-      results.failedMarked++;
+      // Discovery found nothing -- but "not found" is NOT "proven absent"
+      // (RPC gaps, deep reorgs, scan limits). Reversing here restores
+      // spendable balance for a tx that may have landed: the original
+      // double-spend. Fail closed instead: leave the row BROADCAST with its
+      // debit claimed, audit it, and let a later sweep (or an operator with
+      // chain proof) resolve it. Only an explicit definite-no-broadcast
+      // error recorded at broadcast time may auto-reverse -- and the
+      // reconciler has no such proof, so it never reverses unattended.
+      await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'WITHDRAWAL_STUCK_UNKNOWN', entityType: 'Withdrawal', entityId: w.id, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { note: 'discovery inconclusive; debit KEPT claimed, row left BROADCAST for operator/discovery resolution (never auto-reverse)' } }).catch(() => undefined);
+      continue;
+      // Handler continues below (stale-intent sweep)
     }
     // 4) Stale CONFIRMING intents: no credit was given, just terminal-state them.
     const staleIntents = await prisma.depositIntent.findMany({

@@ -20,8 +20,14 @@ if [ "$ATTEMPTS" -ge 30 ]; then
   exit 1
 fi
 
-echo "Running migrations..."
-npx prisma migrate deploy
+echo "Syncing database schema (db push from prisma/schema.prisma)..."
+npx prisma db push --skip-generate --accept-data-loss
+
+# Partial indexes / DDL Prisma cannot express in schema.prisma (idempotent).
+if [ -f scripts/schema-extra.sql ]; then
+  echo "Applying extra schema DDL (scripts/schema-extra.sql)..."
+  npx prisma db execute --schema prisma/schema.prisma --file scripts/schema-extra.sql
+fi
 
 # Optional first-admin bootstrap. Guarded: only when SEED_ON_START=true and
 # no admin exists yet. Never creates demo/mod/seller/buyer accounts.

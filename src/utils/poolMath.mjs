@@ -65,7 +65,7 @@ export function claimUnspent(note) {
 export function ledgerBalance(rows, account) {
   let bal = 0n;
   for (const r of rows) {
-    if (r.account !== account && r.counterAccount !== account) continue;
+    if (r.account !== account) continue; // account-side ONLY (see ledger.ts)
     const a = parseDecimalToBigInt(String(r.amount));
     if (CREDIT.has(r.entryType)) bal += a;
     else bal -= a;

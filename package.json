@@ -9,6 +9,7 @@
     "build": "tsc -p tsconfig.json && node scripts/build-copy.mjs",
     "start": "node dist/server.js",
     "prisma:generate": "prisma generate",
+    "db:push": "prisma db push",
     "prisma:migrate": "prisma migrate deploy",
     "prisma:migrate:dev": "prisma migrate dev",
     "prisma:seed": "tsx prisma/seed.ts",

@@ -25,7 +25,14 @@ async function rpcJson(url: string, body: unknown): Promise<any> {
 export interface DetectedTransfer { txHash: string; network: Network; asset: AssetCode; toAddress: string; receivedAmount: string; confirmations: number; }
 
 export class DepositWatcher {
-  private lastBlock: Record<string, number> = {};
+  private lastBlock: Record<string, number> = {}; // in-memory mirror; WatcherCursor row is the durable source
+  private async readCursor(key: string): Promise<number | null> {
+    try { const r = await prisma.watcherCursor.findUnique({ where: { key } }); return r ? Number(r.cursor.toString()) : null; } catch { return this.lastBlock[key] ?? null; }
+  }
+  private async writeCursor(key: string, value: number) {
+    this.lastBlock[key] = value;
+    try { await prisma.watcherCursor.upsert({ where: { key }, update: { cursor: value }, create: { key, cursor: value } }); } catch { /* in-memory still advances this process */ }
+  }
   async scanEvm(network: Network, asset: AssetCode): Promise<number> {
     // Native-only detection: scan block transactions for transfers TO our deposit
     // addresses (native transfers emit no Transfer logs, so eth_getLogs token scans
@@ -38,7 +45,10 @@ export class DepositWatcher {
     const head = parseInt(headRes?.result ?? '0x0', 16);
     const fromBlock = Math.max(0, head - env.DEPOSIT_SCAN_BLOCKS);
     const key = network + ':native';
-    const prev = this.lastBlock[key] ?? fromBlock;
+    const saved = await this.readCursor(key);
+    const prev = saved ?? this.lastBlock[key] ?? fromBlock;
+    // Never scan older than the window, but a persisted cursor behind the
+    // window still rescans the window (bounded by MAX_BLOCKS_PER_TICK).
     const start = Math.max(fromBlock, prev);
     const addrs = await prisma.depositAddress.findMany({ where: { network, asset, isActive: true }, select: { address: true }, orderBy: { createdAt: 'asc' }, take: 1000 });
     if (!addrs.length) return 0;
@@ -56,12 +66,13 @@ export class DepositWatcher {
       }
       scannedTo = n;
     }
-    this.lastBlock[key] = scannedTo + 1;
+    await this.writeCursor(key, scannedTo + 1);
     return found;
   }
   async enqueueDetected(t: DetectedTransfer): Promise<void> {
     const { jobService } = await import('./job.service.js');
-    await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t });
+    // Dedupe by network+txHash: rescans coalesce to one live job.
+    await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t }, 'scan:' + t.network + ':' + t.txHash);
   }
   async scanAll(): Promise<number> {
     if (env.CHAIN_PROVIDER !== 'real') return 0;
@@ -72,6 +83,7 @@ export class DepositWatcher {
     try { n += await this.scanBtc(); } catch {}
     try { n += await this.scanXrp(); } catch {}
     try { n += await this.scanXmr(); } catch {}
+    try { n += await this.scanTron(); } catch {}
     return n;
   }
   async scanSolana(): Promise<number> {
@@ -81,7 +93,7 @@ export class DepositWatcher {
     let found = 0;
     for (const a of addrs) {
       const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: [a.address, { limit: 20 }] });
-      for (const s of res?.result ?? []) { if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue; await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 }); found++; }
+      for (const s of res?.result ?? []) { if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue; if (s?.err != null) continue; /* failed tx: no lamports moved; ChainService also rejects on meta.err */ await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 }); found++; }
     }
     return found;
   }
@@ -114,7 +126,7 @@ export class DepositWatcher {
     let found = 0;
     for (const a of addrs) {
       const res0 = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'account_tx', params: [{ account: a.address, limit: 20, forward: false }] }).catch(() => null);
-      for (const t of res0?.result?.transactions ?? []) { const hash = String(t?.tx?.hash ?? ''); if (!hash) continue; await this.enqueueDetected({ txHash: hash, network: Network.XRP, asset: AssetCode.XRP, toAddress: a.address, receivedAmount: '0', confirmations: 1 }); found++; }
+      for (const t of res0?.result?.transactions ?? []) { const hash = String(t?.tx?.hash ?? ''); if (!hash) continue; const meta = t?.meta; const code = String(meta?.TransactionResult ?? ''); if (code && code !== 'tesSUCCESS') continue; /* failed/partial in validated ledger: downstream ChainService also requires tesSUCCESS + DeliveredAmount */ await this.enqueueDetected({ txHash: hash, network: Network.XRP, asset: AssetCode.XRP, toAddress: a.address, receivedAmount: '0', confirmations: 1 }); found++; }
     }
     return found;
   }
@@ -127,6 +139,23 @@ export class DepositWatcher {
     for (const t of res?.result?.in ?? []) {
       const hash = String(t.txid ?? ''); if (!hash || t.double_spend_seen) continue;
       await this.enqueueDetected({ txHash: hash, network: Network.MONERO, asset: AssetCode.XMR, toAddress: String(t.address ?? ''), receivedAmount: scaleDownLocal(BigInt(t.amount ?? 0), 12), confirmations: Number(t.confirmations ?? 0) }); found++;
+    }
+    return found;
+  }
+  async scanTron(): Promise<number> {
+    const { rpcUrlFor } = await import('../config/networks.js');
+    const rpc = (rpcUrlFor(Network.TRON) ?? '').replace(/\/$/, ''); if (!rpc) return 0;
+    const addrs = await prisma.depositAddress.findMany({ where: { network: Network.TRON, asset: AssetCode.TRX, isActive: true }, take: 200 });
+    let found = 0;
+    for (const a of addrs) {
+      const res = await fetch(rpc + '/v1/accounts/' + a.address + '/transactions?limit=20&only_confirmed=true').catch(() => null);
+      if (!res?.ok) continue;
+      const body: any = await res.json().catch(() => null);
+      for (const t of body?.data ?? []) {
+        const hash = String(t?.txID ?? ''); if (!hash) continue;
+        const ret = String(t?.ret?.[0]?.contractRet ?? ''); if (ret && ret !== 'SUCCESS') continue;
+        await this.enqueueDetected({ txHash: hash, network: Network.TRON, asset: AssetCode.TRX, toAddress: a.address, receivedAmount: '0', confirmations: Number(t?.blockNumber ? 1 : 0) }); found++;
+      }
     }
     return found;
   }

@@ -19,13 +19,26 @@ export interface OpenIntentLike { id: string; userId: string; orderId?: string|n
 
 export function amountsEqual(a: string, b: string): boolean { try { return parseDecimalToBigInt(a) === parseDecimalToBigInt(b); } catch { return false; } }
 
-export function matchIncoming(intents: OpenIntentLike[], args: { network: string; asset: string; receivedAmount: string; toAddress: string; addressOwnerUserId: string }): OpenIntentLike | null {
+export function matchIncoming(intents: OpenIntentLike[], args: { network: string; asset: string; receivedAmount: string; toAddress: string; addressOwnerUserId: string; intendedOrderId?: string|null }): OpenIntentLike | null {
   const now = Date.now();
-  const open = intents.filter((i) => i.userId === args.addressOwnerUserId && i.network === args.network && i.asset === args.asset && (i.status === 'PENDING' || i.status === 'CONFIRMING') && (!i.expiresAt || new Date(i.expiresAt as any).getTime() > now));
-  // 1) Exact-amount order intent (tier amounts make this unambiguous).
-  const exact = open.filter((i) => !!i.orderId && i.expectedAmount != null && amountsEqual(String(i.expectedAmount), args.receivedAmount));
-  if (exact.length === 1) return exact[0] as OpenIntentLike;
-  if (exact.length > 1) { exact.sort((x, y) => String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''))); return exact[0] as OpenIntentLike; }
+  // addressOwnerUserId '' = shared-address (pool) mode: match across users FIFO by exact amount; caller guarantees destination is the shared pool wallet.
+  const open = intents.filter((i) => (!args.addressOwnerUserId || i.userId === args.addressOwnerUserId) && i.network === args.network && i.asset === args.asset && (i.status === 'PENDING' || i.status === 'CONFIRMING') && (!i.expiresAt || new Date(i.expiresAt as any).getTime() > now));
+  // 0) EXPLICIT order intent: only an intent the caller bound to a specific
+  // order (created by setupOrder for that order, or a webhook/job payload
+  // carrying orderId) may fund escrow. Amount coincidence NEVER attributes
+  // a deposit to an order -- a 1 ETH top-up while a 1 ETH order waits is a
+  // top-up, not escrow, and must credit available balance only.
+  if (args.intendedOrderId) {
+    const bound = open.filter((i) => !!i.orderId && String(i.orderId) === String(args.intendedOrderId));
+    if (bound.length) { bound.sort((x, y) => String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''))); return bound[0] as OpenIntentLike; }
+    return null; // caller explicitly targeted an order with no open intent: never fall through to guesses
+  }
+  // 1) No explicit order context (scanner/webhook without orderId): order
+  // intents are NOT eligible by amount. Escrow funding happens only via
+  // setupOrder's intent + an explicit orderId (webhook/processVerifiedDeposit
+  // path), so scanner-attributed deposits always land as top-ups/pool credits.
+  // (order intents intentionally excluded here -- see step 0/1 above)
+  void 0;
   // 2) Exact pool denomination (never a free-amount top-up).
   const poolExact = open.filter((i) => i.kind === 'POOL' && !i.orderId && i.expectedAmount != null && amountsEqual(String(i.expectedAmount), args.receivedAmount));
   if (poolExact.length >= 1) { poolExact.sort((x, y) => String(x.createdAt ?? '').localeCompare(String(y.createdAt ?? ''))); return poolExact[0] as OpenIntentLike; }

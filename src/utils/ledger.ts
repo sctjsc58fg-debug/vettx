@@ -3,30 +3,42 @@ import type { PrismaClient } from '@prisma/client';
 import { parseDecimalToBigInt } from './money.js';
 
 /**
- * Ledger balance computed in SQL (SUM) instead of loading every ledger row
- * into the Node process. Semantics match the previous in-JS scan: credit
- * entry types (DEPOSIT_CREDIT / ESCROW_RELEASE / ESCROW_REFUND) add, every
- * other entry type subtracts, for rows touching the account on either side.
- * Amounts are Decimal(36,18); SUM returns numeric, converted via the
- * 10^18-scale BigInt parser (exact, no floats).
+ * Account-side ledger balances. A row contributes to an account's
+ * balance ONLY when that account is its `account` side: credit types
+ * (DEPOSIT_CREDIT/ESCROW_RELEASE/ESCROW_REFUND) add, all others subtract.
+ * The counterAccount side NEVER counts -- it is a memo of the other leg.
+ * The old side-blind version summed rows where account OR counterAccount
+ * matched (with the account-side sign), so any credit-type row naming
+ * user:<id>:available as the COUNTER minted spendable balance (pool
+ * funding credits), and non-credit rows like ESCROW_LOCK (counter =
+ * user available) double-debited the user. Pool accounts follow the same
+ * convention: the pool credit row carries account = pool:<...> (adds),
+ * the user debit row carries account = user:<id>:available (subtracts).
+ * BigInt conversion via the 10^18-scale parser is exact (no floats).
  */
 export type LedgerClient = Prisma.TransactionClient | PrismaClient;
 
+// Counter-side rows NEVER affect the account's balance: the counter is a
+// memo of where the other side went, and the sign convention is defined
+// by the account side only. (The old code summed both sides with the
+// account-side sign, minting balance from counter-side credits AND
+// double-debiting counter-side non-credits.)
+const CREDIT_TYPES = "'DEPOSIT_CREDIT','ESCROW_RELEASE','ESCROW_REFUND'";
+
 export async function ledgerBalanceBigInt(
   client: LedgerClient,
-  where: { userId?: string; asset: string; network?: string; account?: string },
+  where: { userId?: string; asset: string; network?: string; account?: string; userIdForAccount?: boolean },
 ): Promise<bigint> {
+  const target = where.account ?? (where.userId ? 'user:' + where.userId + ':available' : null);
+  if (!target) throw new Error('ledgerBalanceBigInt requires account or userId');
   const conds: Prisma.Sql[] = [Prisma.sql`"asset"::text = ${where.asset}`];
   if (where.network) conds.push(Prisma.sql`"network"::text = ${where.network}`);
-  if (where.userId) conds.push(Prisma.sql`"userId" = ${where.userId}`);
-  if (where.account) {
-    conds.push(Prisma.sql`("account" = ${where.account} OR "counterAccount" = ${where.account})`);
-  } else if (where.userId) {
-    const ua = 'user:' + where.userId + ':available';
-    conds.push(Prisma.sql`("account" = ${ua} OR "counterAccount" = ${ua})`);
-  }
+  // User balances are scoped to rows owned by that user; explicit account
+  // balances (pool:<net>:<asset>:<denom>) span all users by design.
+  if (where.userId && !where.account) conds.push(Prisma.sql`"userId" = ${where.userId}`);
+  conds.push(Prisma.sql`"account" = ${target}`);
   const rows = await client.$queryRaw<Array<{ bal: unknown }>>(Prisma.sql`
-    SELECT COALESCE(SUM(CASE WHEN "entryType"::text IN ('DEPOSIT_CREDIT','ESCROW_RELEASE','ESCROW_REFUND') THEN "amount" ELSE -"amount" END), 0) AS bal
+    SELECT COALESCE(SUM(CASE WHEN "entryType"::text IN (${Prisma.raw(CREDIT_TYPES)}) THEN "amount" ELSE -"amount" END), 0) AS bal
     FROM "EscrowLedgerEntry"
     WHERE ${Prisma.join(conds, ' AND ')}
   `);

@@ -1,0 +1,1 @@
+Mixed fixed-denomination withdrawals, fail-closed broadcast discovery, side-aware ledger balances, schema-only DB (no migrations/KYC)

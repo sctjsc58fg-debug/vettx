@@ -30,14 +30,16 @@ test('pool never negative: debitExact denies overspend, exact debit drains to ze
   assert.equal(bigintToDecimalString(bal),'0');
   assert.equal(debitExact(bal,'100'),null);
 });
-test('pool ledger sums BOTH account and counterAccount sides',()=>{
+test('pool ledger sums account side only (counter side never counts)',()=>{
   const acc='pool:SEPOLIA:USDT:10';
   const rows=[
     {account:acc,counterAccount:'deposit:tx1',amount:'10',entryType:'DEPOSIT_CREDIT'},
     {account:'user:u1:available',counterAccount:acc,amount:'10',entryType:'DEPOSIT_CREDIT'},
     {account:acc,counterAccount:'pool-payout:p1',amount:'10',entryType:'WITHDRAWAL'},
   ];
-  assert.equal(bigintToDecimalString(ledgerBalance(rows,acc)),'10');
+  // account-side rows: +10 DEPOSIT_CREDIT, -10 WITHDRAWAL = 0. The middle
+  // row (user account, pool as counter) must NOT touch the pool balance.
+  assert.equal(bigintToDecimalString(ledgerBalance(rows,acc)),'0');
   assert.equal(bigintToDecimalString(ledgerBalance(rows.slice(0,1),acc)),'10');
 });
 test('epoch shuffle: same multiset, deterministic per seed, never loses/duplicates',()=>{

@@ -6,9 +6,15 @@
  * broadcast it already sent, the retry pays TWICE. So every send gets a
  * SignerBroadcast row claimed BEFORE anything is signed:
  *   - CLAIMED    broadcast in flight (or crashed mid-flight; reclaimable
- *                after expiresAt)
+ *                after expiresAt -- and only after API-side on-chain
+ *                discovery finds nothing; see reclaim guards below)
  *   - COMPLETED  txHash is final; replays return it without re-sending
- *   - FAILED     broadcast definitively did not land (reclaimable)
+ *   - FAILED     broadcast DEFINITELY did not land (reclaimable). Only
+ *                explicit pre-broadcast refusals may land here.
+ *   - UNKNOWN    broadcast may have landed (timeout after send, crash
+ *                mid-flight, ambiguous RPC error). NEVER auto-reclaimed:
+ *                a retry returns in-flight/unknown and the API must run
+ *                on-chain discovery (or an operator) before any re-send.
  * The row is keyed by correlationId and bound to a payload hash, so one
  * correlationId can never be reused for a different amount/destination.
  */
@@ -36,10 +42,17 @@ export function payloadHash(p: BroadcastPayload): string {
     .digest('hex');
 }
 
+/** Error codes that POSITIVELY prove nothing was broadcast (refused before signing/sending). */
+export const DEFINITE_NO_BROADCAST_CODES = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'INVALID_DESTINATION', 'CORRELATION_PAYLOAD_MISMATCH']);
+export function isDefiniteNoBroadcastCode(code: string | undefined): boolean {
+  return !!code && DEFINITE_NO_BROADCAST_CODES.has(code);
+}
+
 export type ClaimResult =
   | { kind: 'claimed' } // caller owns this row and may broadcast now
   | { kind: 'completed'; txHash: string } // already broadcast; return this hash
   | { kind: 'in-flight' } // another attempt owns it; caller must not send
+  | { kind: 'unknown' } // previous attempt may have landed; discovery required, never auto-resend
   | { kind: 'payload-mismatch' }; // correlationId reused for a DIFFERENT send
 
 /** Atomically claim correlationId for this exact payload, or report its state. */
@@ -62,10 +75,21 @@ export async function claimBroadcast(correlationId: string, p: BroadcastPayload)
     if (!row) return { kind: 'in-flight' }; // raced delete; treat conservatively
     if (row.payloadHash !== hash) return { kind: 'payload-mismatch' };
     if (row.status === 'COMPLETED' && row.txHash) return { kind: 'completed', txHash: row.txHash };
+    if ((row as any).status === 'UNKNOWN') return { kind: 'unknown' }; // never auto-reclaim: may have landed
     if (row.status === 'CLAIMED' && row.expiresAt.getTime() > Date.now()) return { kind: 'in-flight' };
-    // FAILED, or CLAIMED but expired (previous attempt crashed): reclaim atomically.
+    if (row.status === 'CLAIMED') {
+      // Expired CLAIMED = previous attempt crashed mid-flight; it may have
+      // broadcast. Do NOT reclaim blindly (that is the double-pay path):
+      // park it UNKNOWN and require API-side discovery / operator action.
+      await prisma.signerBroadcast.updateMany({
+        where: { correlationId, payloadHash: hash, status: 'CLAIMED', expiresAt: row.expiresAt },
+        data: { status: 'UNKNOWN' as never, lastError: 'claim expired mid-flight; broadcast outcome unknown (discovery required before any re-send)' },
+      }).catch(() => undefined);
+      return { kind: 'unknown' };
+    }
+    // FAILED (definite no-broadcast only): reclaim atomically.
     const reclaimed = await prisma.signerBroadcast.updateMany({
-      where: { correlationId, payloadHash: hash, status: row.status, expiresAt: row.expiresAt },
+      where: { correlationId, payloadHash: hash, status: 'FAILED', expiresAt: row.expiresAt },
       data: { status: 'CLAIMED', expiresAt: new Date(Date.now() + CLAIM_TTL_MS), attempts: { increment: 1 }, lastError: null },
     });
     return reclaimed.count === 1 ? { kind: 'claimed' } : { kind: 'in-flight' };
@@ -76,6 +100,15 @@ export async function completeBroadcast(correlationId: string, txHash: string): 
   await prisma.signerBroadcast.update({ where: { correlationId }, data: { status: 'COMPLETED', txHash, lastError: null } });
 }
 
-export async function failBroadcast(correlationId: string, error: string): Promise<void> {
-  await prisma.signerBroadcast.update({ where: { correlationId }, data: { status: 'FAILED', lastError: error.slice(0, 500) } });
+export async function failBroadcast(correlationId: string, error: string, opts?: { definite?: boolean }): Promise<void> {
+  // Default (no definite proof) -> UNKNOWN, never the reclaimable FAILED:
+  // a timeout after sendRPC may have landed the tx, and a retry that
+  // re-claims FAILED would broadcast it a second time.
+  const status = opts?.definite ? 'FAILED' : 'UNKNOWN';
+  await prisma.signerBroadcast.update({ where: { correlationId }, data: { status: status as never, lastError: error.slice(0, 500) } });
+}
+
+/** Operator/API escape hatch: after on-chain discovery proves nothing landed, allow reclaim. */
+export async function resolveUnknownAsNotSent(correlationId: string): Promise<void> {
+  await prisma.signerBroadcast.updateMany({ where: { correlationId, status: 'UNKNOWN' as never }, data: { status: 'FAILED', lastError: 'operator/discovery: proven not sent; reclaimable' } });
 }

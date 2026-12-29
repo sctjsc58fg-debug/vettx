@@ -145,7 +145,6 @@ Swagger UI at `/docs` is served only outside production unless `ENABLE_SWAGGER=t
 - [ ] Periodic `AuthService.pruneExpiredTokens()` (cron/worker) — keeps token tables small
 - [ ] `npm audit` clean; rebuild images for base-image CVE fixes
 - [ ] DB backups + PITR; restrict Postgres to the compose network (default)
-- [ ] KYC/AML provider hooked into `User.kycStatus` before handling fiat/crypto value
 
 ## Notes / limitations
 

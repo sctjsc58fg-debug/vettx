@@ -15,7 +15,7 @@ import { Network, AssetCode } from '@prisma/client';
 import { deriveKeys, isValidAddressForNetwork } from '../utils/address.js';
 import { isNativePair, signAndBroadcast } from './chains.js';
 import { timingSafeEqual } from 'node:crypto';
-import { claimBroadcast, completeBroadcast, failBroadcast } from './idempotency.js';
+import { claimBroadcast, completeBroadcast, failBroadcast, isDefiniteNoBroadcastCode, resolveUnknownAsNotSent } from './idempotency.js';
 import { parseDecimalToBigInt } from '../utils/money.js';
 
 // Minimal env for signer process (does not load full API env schema)
@@ -145,11 +145,16 @@ app.post('/v1/sign-and-broadcast', async (req, reply) => {
   if (!isValidAddressForNetwork(body.network, body.toAddress)) {
     return reply.status(400).send({ error: { code: 'INVALID_ADDRESS', message: 'Invalid destination for ' + body.network } });
   }
-  // Signer-side ceiling (SIGNER_MAX_SEND_AMOUNT, default 100000 units/asset):
-  // even a caller holding the shared token cannot drain more than this per send.
-  const maxSend = process.env.SIGNER_MAX_SEND_AMOUNT || '100000';
+  // Signer-side ceiling: PER-ASSET, in the asset's own units (a single
+  // cross-asset number is 100000 BTC in one shot). SIGNER_MAX_SEND_AMOUNT is
+  // the legacy global fallback; SIGNER_MAX_SEND_<ASSET> (e.g.
+  // SIGNER_MAX_SEND_BTC=2) wins per asset, and a per-asset value that is
+  // unset fails closed to the global -- operators must set tight per-asset
+  // ceilings for BTC/ETH/SOL etc. (see .env.example).
+  const perAsset = process.env['SIGNER_MAX_SEND_' + body.asset];
+  const maxSend = perAsset || process.env.SIGNER_MAX_SEND_AMOUNT || '100000';
   if (parseDecimalToBigInt(body.amount) > parseDecimalToBigInt(maxSend)) {
-    return reply.status(400).send({ error: { code: 'AMOUNT_TOO_LARGE', message: 'Amount exceeds signer per-send maximum for ' + body.asset } });
+    return reply.status(400).send({ error: { code: 'AMOUNT_TOO_LARGE', message: 'Amount exceeds signer per-send maximum for ' + body.asset + ' (' + maxSend + ' ' + body.asset + ')' } });
   }
 
   // CLAIM BEFORE BROADCAST (durable, Postgres-backed). A retry with the same
@@ -166,6 +171,13 @@ app.post('/v1/sign-and-broadcast', async (req, reply) => {
   if (claim.kind === 'in-flight') {
     return reply.status(409).send({ error: { code: 'BROADCAST_IN_PROGRESS', message: 'A broadcast with this correlationId is already in progress' } });
   }
+  if (claim.kind === 'unknown') {
+    // A previous attempt may have landed. NEVER re-broadcast blindly: the
+    // API must run on-chain discovery first (and, if it positively proves
+    // nothing landed, resolve the row via /v1/resolve-unknown or an
+    // operator). Unknown is not retryable-as-send.
+    return reply.status(409).send({ error: { code: 'BROADCAST_UNKNOWN', message: 'Previous broadcast outcome unknown for this correlationId; run on-chain discovery before any re-send' } });
+  }
 
   try {
     const keys = deriveKeys(MASTER, MNEMONIC, body.fromUserId, body.network, body.asset, body.fromIndex, btcHrp());
@@ -177,8 +189,9 @@ app.post('/v1/sign-and-broadcast', async (req, reply) => {
       toAddress: body.toAddress,
     });
     if (!txHash || String(txHash).startsWith('mock_')) {
-      await failBroadcast(body.correlationId, 'No real on-chain txHash returned');
-      return reply.status(500).send({ error: { code: 'BROADCAST_FAILED', message: 'No real on-chain txHash' } });
+      // No hash returned: cannot prove nothing landed -> UNKNOWN, not FAILED.
+      await failBroadcast(body.correlationId, 'No real on-chain txHash returned (outcome unknown)', { definite: false });
+      return reply.status(500).send({ error: { code: 'BROADCAST_UNKNOWN', message: 'No real on-chain txHash returned; outcome unknown, discovery required before retry' } });
     }
     await completeBroadcast(body.correlationId, txHash);
     req.log.info({ correlationId: body.correlationId, network: body.network, txHash }, 'broadcast ok');
@@ -187,13 +200,28 @@ app.post('/v1/sign-and-broadcast', async (req, reply) => {
     const code = e?.code || 'BROADCAST_FAILED';
     const message = String(e?.message || e).slice(0, 500);
     // The tx may still have landed despite the error (timeout after send).
-    // Mark FAILED only so a later retry re-claims; the CLAIMED->retry path is
-    // guarded by the API-side on-chain discovery before any re-broadcast.
-    await failBroadcast(body.correlationId, code + ': ' + message).catch(() => undefined);
-    req.log.error({ correlationId: body.correlationId, network: body.network, code, message }, 'broadcast failed');
-    const status = code === 'FEE_TOO_HIGH' ? 429 : code === 'INSUFFICIENT_FUNDS' || code === 'INVALID_ADDRESS' || code === 'UNSUPPORTED' ? 400 : 500;
-    return reply.status(status).send({ error: { code, message } });
+    // Only POSITIVE pre-broadcast refusals become reclaimable FAILED; any
+    // ambiguous error is UNKNOWN (never auto-reclaimed, never re-sent).
+    // The API side runs discovery and may call /v1/resolve-unknown only
+    // when discovery positively proves nothing landed.
+    const definite = isDefiniteNoBroadcastCode(code);
+    await failBroadcast(body.correlationId, code + ': ' + message, { definite }).catch(() => undefined);
+    req.log.error({ correlationId: body.correlationId, network: body.network, code, message, definite }, 'broadcast failed');
+    const status = code === 'FEE_TOO_HIGH' ? 429 : code === 'INSUFFICIENT_FUNDS' || code === 'INVALID_ADDRESS' || code === 'UNSUPPORTED' ? 400 : definite ? 400 : 409;
+    const outCode = definite ? code : code === 'BROADCAST_FAILED' ? 'BROADCAST_UNKNOWN' : code;
+    return reply.status(status).send({ error: { code: outCode, message } });
   }
+});
+
+const resolveSchema = z.object({ correlationId: z.string().min(1).max(256), provenNotSent: z.literal(true) });
+// API/operator endpoint: call ONLY after on-chain discovery positively
+// proves no tx landed for this correlationId. Flips UNKNOWN -> FAILED so a
+// retry may reclaim. Authenticated by the same shared token (onRequest hook).
+app.post('/v1/resolve-unknown', async (req, reply) => {
+  const parsed = resolveSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: { code: 'INVALID_ADDRESS', message: 'Body must be {correlationId, provenNotSent:true}' } });
+  await resolveUnknownAsNotSent(parsed.data.correlationId);
+  return { ok: true, correlationId: parsed.data.correlationId };
 });
 
 process.on('SIGTERM', async () => { await app.close().catch(() => undefined); process.exit(0); });

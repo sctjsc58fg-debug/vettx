@@ -6,10 +6,7 @@ import { ValidationError } from '../utils/errors.js';
 import { deriveRealAddress } from '../utils/address.js';
 import { sendFromUserWallet, hotAddressForUser } from '../utils/signer.js';
 import { chainService, type VerifiedTx } from './chain.service.js';
-import { createPublicClient, http, formatUnits } from 'viem';
-import { sepolia, mainnet, bsc } from 'viem/chains';
-import { rpcUrlFor } from '../config/networks.js';
-import { parseDecimalToBigInt } from '../utils/money.js';
+
 
 /**
  * Real wallet address derivation and server-side RPC verification boundary.
@@ -98,35 +95,10 @@ export class RealWalletProvider implements WalletProvider {
     return { txHash };
   }
   depositAddress(userId: string, network: Network, asset: AssetCode) { return hotAddressForUser(userId, network, asset, 0); }
-  /**
-   * Best-effort scan of recent EVM blocks for an outgoing transfer from the
-   * user's derived address to the withdrawal destination. If the RPC cannot
-   * prove the transfer, returns null and reconciliation safely marks the
-   * withdrawal FAILED + reverses the ledger debit (never double-broadcasts).
-   */
+  /** Delegates to discovery.ts (all chains). null = not found/cannot prove, never "proven absent". */
   async discoverOutgoingTx(a: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }): Promise<string | null> {
-    if (a.network !== Network.SEPOLIA && a.network !== Network.ETHEREUM && a.network !== Network.BSC) return null;
-    const rpc = rpcUrlFor(a.network); if (!rpc) return null;
-    const chain = a.network === Network.SEPOLIA ? sepolia : a.network === Network.BSC ? bsc : mainnet;
-    const client = createPublicClient({ chain, transport: http(rpc) });
-    const from = hotAddressForUser(a.userId, a.network, a.asset, 0).toLowerCase();
-    const to = a.toAddress.toLowerCase();
-    const target = parseDecimalToBigInt(a.amount);
-    let latest: bigint;
-    try { latest = await client.getBlockNumber(); } catch { return null; }
-    const start = latest > 120n ? latest - 120n : 0n;
-    for (let blockNo = latest; blockNo >= start; blockNo--) {
-      let block: any;
-      try { block = await client.getBlock({ blockNumber: blockNo, includeTransactions: true }); } catch { continue; }
-      for (const tx of (block?.transactions ?? []) as any[]) {
-        if (typeof tx === 'string') continue;
-        if (String(tx.from ?? '').toLowerCase() !== from) continue;
-        if (String(tx.to ?? '').toLowerCase() !== to) continue;
-        if (Number(tx.timestamp ?? 0) > 0 && Number(tx.timestamp) * 1000 < a.after.getTime()) continue;
-        try { if (parseDecimalToBigInt(formatUnits(tx.value, 18)) === target) return String(tx.hash); } catch { /* skip */ }
-      }
-    }
-    return null;
+    const { discoverOutgoingTx } = await import('./discovery.js');
+    return discoverOutgoingTx(a);
   }
 }
 export function activeProvider(): WalletProvider { return new RealWalletProvider(); }
@@ -171,14 +143,25 @@ export class WalletService {
     }
     const address = await this.provider.deriveAddress(userId, network, asset, 0);
     try { return await prisma.depositAddress.create({ data: { userId, network, asset, address, derivationIndex: 0 } }); }
-    catch { const winner = await prisma.depositAddress.findFirst({ where: { network, address } }); if (winner) return winner; throw new Error('deposit address creation failed'); }
+    catch { const winner = await prisma.depositAddress.findFirst({ where: { network, address } }); if (winner && winner.userId === userId) return winner; throw new Error('deposit address collision with another account; refusing to hand out a foreign address'); }
   }
   async freshDepositAddress(userId: string, network: Network, asset: AssetCode) {
     // Shared-address model: one deposit address per user/network/asset; intents differentiate orders/top-ups.
     return this.getOrCreateDepositAddress(userId, network, asset);
   }
   async discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }) {
-    return this.provider.discoverOutgoingTx(args);
+    const { discoverOutgoingTx } = await import('./discovery.js');
+    return discoverOutgoingTx(args);
+  }
+  /** True only when the error positively proves nothing was broadcast (see discovery.ts). */
+  isDefiniteNoBroadcast(err: unknown): boolean {
+    const e: any = err;
+    const code = String(e?.code ?? '');
+    const msg = String(e?.message ?? err ?? '');
+    const definiteCodes = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION']);
+    if (definiteCodes.has(code)) return true;
+    if (e?.status === 400 && code !== 'BROADCAST_FAILED') return true;
+    return /requires SIGNER_ENABLED|WALLET_MASTER_SECRET not configured|SIGNER_URL is not configured|Invalid destination|exceeds signer per-send|Insufficient funds|did not return a real on-chain tx hash|escrow release requires/i.test(msg);
   }
 }
 export const walletService = new WalletService();

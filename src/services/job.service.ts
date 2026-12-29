@@ -21,6 +21,7 @@ export function queueForType(type: string): QueueName {
   switch (type) {
     case 'AUTO_RELEASE_ESCROW':
     case 'BROADCAST_WITHDRAWAL':
+    case 'ADVANCE_MIXED_WITHDRAWAL':
       return 'escrow-release';
     case 'RECONCILE_STUCK':
     case 'EXPIRE_ORDERS':
@@ -61,8 +62,14 @@ export async function closeBullQueues(): Promise<void> {
 export class JobService {
   constructor(private escrow = new EscrowService()) {}
 
-  async enqueue(type: string, payload: object) {
-    const job = await prisma.backgroundJob.create({ data: { type, payload: payload as never } });
+  async enqueue(type: string, payload: object, dedupeKey?: string) {
+    if (dedupeKey) {
+      const existing = await prisma.backgroundJob.findFirst({ where: { dedupeKey, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } }, orderBy: { createdAt: 'asc' } });
+      if (existing) return existing; // coalesce watcher rescans / duplicate deliveries
+    }
+    let job;
+    try { job = await prisma.backgroundJob.create({ data: { type, payload: payload as never, dedupeKey } }); }
+    catch (e:any) { if (dedupeKey && e?.code === 'P2002') { const ex = await prisma.backgroundJob.findFirst({ where: { dedupeKey, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } } }); if (ex) return ex; } throw e; }
     // Best-effort BullMQ wake-up; DB row + worker polling guarantee eventual delivery.
     const queues = await getBullQueues().catch(() => null);
     const q = queues?.get(queueForType(type));
@@ -77,18 +84,22 @@ export class JobService {
   }
 
   async processOne(): Promise<boolean> {
-    const job = await prisma.backgroundJob.findFirst({
-      where: { status: { in: ['PENDING', 'FAILED'] }, nextAttemptAt: { lte: new Date() } },
-      orderBy: { createdAt: 'asc' },
-    });
-    if (!job) return false;
-    const claimed = await prisma.backgroundJob.updateMany({
-      where: { id: job.id, status: job.status },
-      data: { status: 'PROCESSING', attempts: { increment: 1 } },
-    });
-    if (claimed.count === 0) return true;
+    // Atomic claim with FOR UPDATE SKIP LOCKED: concurrent workers/replicas
+    // never contend on the same row (findFirst+updateMany raced and the
+    // loser spun). The row is flipped to PROCESSING inside the same tx.
+    const claimedRows = await prisma.$queryRaw<Array<{ id: string; type: string; payload: unknown; attempts: number; maxAttempts: number }>>`
+      UPDATE "BackgroundJob" SET "status" = 'PROCESSING', "attempts" = "attempts" + 1, "updatedAt" = NOW()
+      WHERE "id" = (
+        SELECT "id" FROM "BackgroundJob"
+        WHERE "status" IN ('PENDING','FAILED') AND "nextAttemptAt" <= NOW()
+        ORDER BY "createdAt" ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT 1
+      ) RETURNING "id", "type", "payload", "attempts", "maxAttempts"`;
+    if (!claimedRows.length) return false;
+    const job = { id: claimedRows[0]!.id, type: claimedRows[0]!.type, payload: claimedRows[0]!.payload as Record<string, unknown>, attempts: claimedRows[0]!.attempts - 1, maxAttempts: claimedRows[0]!.maxAttempts };
+    const p = job.payload;
     try {
-      const p = job.payload as Record<string, unknown>;
       if (job.type === 'PROCESS_DEPOSIT') {
         await this.escrow.processVerifiedDeposit({
           orderId: String(p.orderId),
@@ -119,6 +130,8 @@ export class JobService {
         });
       } else if (job.type === 'BROADCAST_WITHDRAWAL') {
         await this.escrow.broadcastWithdrawal(String(p.withdrawalId));
+      } else if (job.type === 'ADVANCE_MIXED_WITHDRAWAL') {
+        await poolService.advanceMixedWithdrawal(String(p.withdrawalId));
       } else if (job.type === 'BROADCAST_POOL_PAYOUT') {
         await poolService.broadcastPayout(String(p.payoutId));
       } else if (job.type === 'HANDLE_REORG') {
@@ -171,12 +184,13 @@ export class JobService {
     });
     for (const o of stale) await this.escrow.expireOrder(o.id);
 
-    // Auto-release + stuck withdrawal reconciliation
+    // Auto-release + stuck withdrawal reconciliation + reorg sweep
     try {
       await this.escrow.reconcileStuck();
     } catch {
       /* non-fatal */
     }
+    try { await this.escrow.sweepReorgedDeposits(); } catch { /* non-fatal: next reconcile retries */ }
 
     return stale.length;
   }

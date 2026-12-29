@@ -20,13 +20,6 @@ enum Role {
   ADMIN
 }
 
-enum KycStatus {
-  NONE
-  PENDING
-  VERIFIED
-  REJECTED
-}
-
 enum ListingStatus {
   DRAFT
   ACTIVE
@@ -86,6 +79,7 @@ enum SignerBroadcastStatus {
   CLAIMED
   COMPLETED
   FAILED
+  UNKNOWN
 }
 
 enum LedgerEntryType {
@@ -150,7 +144,6 @@ model User {
   displayName   String?
   avatarUrl     String?
   role          Role      @default(USER)
-  kycStatus     KycStatus @default(NONE)
   isBanned      Boolean   @default(false)
   banReason     String?
   bannedUntil   DateTime?
@@ -616,10 +609,22 @@ model BackgroundJob {
   maxAttempts   Int @default(5)
   nextAttemptAt DateTime @default(now())
   lastError     String?
+  // Stable dedupe key (e.g. scan:<network>:<txHash>). Unique partial index
+  // in the migration coalesces watcher rescans of the same signature to one
+  // live job instead of unbounded duplicates.
+  dedupeKey     String?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   @@index([status, nextAttemptAt])
   @@index([type, status])
+}
+
+// Persisted watcher cursor: survives restarts/replicas so EVM scans resume
+// where they left off instead of rescanning DEPOSIT_SCAN_BLOCKS every boot.
+model WatcherCursor {
+  key       String   @id
+  cursor    Decimal  @db.Decimal(36, 18)
+  updatedAt DateTime @updatedAt
 }
 
 // ===================== Preload wallet accounts / withdrawals / auditable batching =====================
@@ -645,11 +650,14 @@ model WalletAccount {
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   status WalletAccountStatus @default(ACTIVE)
   version Int @default(0)
-  // Velocity controls: single-transaction cap + rolling 24h cap (BigInt-safe Decimal(36,18)).
+  // Velocity controls (legacy raw-unit tallies, kept for audit/back-compat).
   dailyWithdrawn Decimal @db.Decimal(36,18) @default(0)
   dailyWindowStart DateTime?
   dailyLimit Decimal @db.Decimal(36,18) @default(10000)
   txLimit Decimal @db.Decimal(36,18) @default(1000)
+  // USD-denominated velocity (the enforced caps): rolling-24h USD withdrawn.
+  dailyWithdrawnUsd Decimal @db.Decimal(36,18) @default(0)
+  dailyUsdWindowStart DateTime?
   createdAt DateTime @default(now()) @updatedAt
   updatedAt DateTime @updatedAt
   withdrawals Withdrawal[]
@@ -665,6 +673,17 @@ model Withdrawal {
   amount Decimal @db.Decimal(36,18)
   toAddress String
   status WithdrawalStatus @default(PENDING)
+  // Mixed withdrawal: when set, this withdrawal's coins exit via the
+  // fixed-denomination privacy pool (shared hot wallet, shuffled epoch
+  // payouts) instead of a direct send from the user's own address. It is
+  // settled by PoolPayout rows (one per denomination part); PoolPayout.
+  // withdrawalId links back here. Legacy withdrawals have null.
+  mixed Boolean @default(false)
+  mixingPoolPayoutIds String[] @default([])
+  // PoolNote ids minted for this mixed withdrawal (SWEEPING until each
+  // sweep to the shared pool hot wallet lands; payouts are created only
+  // after ALL sweeps succeed, and their ids land in mixingPoolPayoutIds).
+  mixingPoolNoteIds String[] @default([])
   idempotencyKey String @unique
   ledgerRef String?
   txHash String?
@@ -706,6 +725,10 @@ enum DepositIntentKind {
   POOL
 }
 enum PoolNoteStatus {
+  // SWEEPING/SWEEP_FAILED are balance-funded notes whose on-chain sweep
+  // user-deposit -> pool hot wallet has not (yet) landed; never spendable.
+  SWEEPING
+  SWEEP_FAILED
   UNSPENT
   SPENT
 }
@@ -769,6 +792,8 @@ model PoolPayout {
   batchId        String?
   batch          MixerBatch?      @relation(fields: [batchId], references: [id])
   orderId        String?
+  // Parent mixed Withdrawal (null for direct pool withdrawals via notes).
+  withdrawalId   String?
   failureReason  String?
   queuedAt       DateTime         @default(now())
   broadcastAt    DateTime?

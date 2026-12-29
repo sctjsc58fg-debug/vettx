@@ -22,6 +22,7 @@ const KNOWN_PLACEHOLDER_PATTERNS = [
 function isPlaceholder(value: string): boolean {
   return KNOWN_PLACEHOLDER_PATTERNS.some((re) => re.test(value));
 }
+function parseDecimalSafe(v: string): number { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 
 function strongSecret(field: string) {
   return z
@@ -127,7 +128,7 @@ const envSchema = z
     // {"SEPOLIA":"0x...","BITCOIN":"tb1...","SOLANA_DEVNET":"..."}. REQUIRED (per network in
     // use) whenever a fee is charged; release fails closed before claim if missing/invalid.
     PLATFORM_FEE_ADDRESSES_JSON: z.string().optional(),
-    AUTO_RELEASE_DEFAULT: z.string().optional().transform((v) => v === 'true'),
+    AUTO_RELEASE_DEFAULT: z.string().optional().transform((v) => v === 'true'), // default OFF: auto-release only when explicitly opted in (compose default false)
     EMAIL_VERIFICATION_REQUIRED: z.string().optional().transform((v) => v !== 'false'),
     // Custodial fixed-denomination pool (mixer) is a BUILTIN feature: always enabled,
     // not feature-flagged. (MIXER_ENABLED env is ignored/removed.)
@@ -136,8 +137,23 @@ const envSchema = z
     ADDRESS_BLOCKLIST: z.string().default(''),
     // --- Custody hardening: claim-first broadcast, velocity, rate limits, KMS, reconciliation ---
     TOTP_STEP_UP_REQUIRED: z.string().optional().transform((v) => v !== 'false'), // fresh TOTP code for withdrawals / payout changes
-    WITHDRAWAL_TX_LIMIT: z.string().default('1000'), // max single withdrawal (decimal string)
-    WITHDRAWAL_DAILY_LIMIT: z.string().default('10000'), // rolling 24h withdrawal cap (decimal string)
+    WITHDRAWAL_TX_LIMIT: z.string().default('1000'), // legacy raw-unit (ignored when USD caps enforced; kept for back-compat validation)
+    WITHDRAWAL_DAILY_LIMIT: z.string().default('10000'), // legacy raw-unit (ignored when USD caps enforced)
+    // USD-denominated caps (the real limits). Amounts are compared after
+    // converting with ASSET_USD_PRICES_JSON; unpriced assets fail closed.
+    WITHDRAWAL_TX_LIMIT_USD: z.string().default('10000'), // max USD value per withdrawal
+    WITHDRAWAL_DAILY_LIMIT_USD: z.string().default('50000'), // max USD value per rolling 24h
+    ASSET_USD_PRICES_JSON: z.string().optional(), // e.g. {"BTC":100000,"ETH":3000,"USDT":1}
+    // Per-asset signer ceilings (asset units), e.g. SIGNER_MAX_SEND_BTC=2.
+    // Dynamic keys (SIGNER_MAX_SEND_<ASSET>) are read directly from
+    // process.env by the signer; only the legacy global is schema'd here.
+    SIGNER_MAX_SEND_BTC: z.string().optional(),
+    SIGNER_MAX_SEND_ETH: z.string().optional(),
+    SIGNER_MAX_SEND_BNB: z.string().optional(),
+    SIGNER_MAX_SEND_SOL: z.string().optional(),
+    SIGNER_MAX_SEND_TRX: z.string().optional(),
+    SIGNER_MAX_SEND_XRP: z.string().optional(),
+    SIGNER_MAX_SEND_XMR: z.string().optional(),
     RATE_LIMIT_MONEY_MAX: z.coerce.number().int().min(1).default(15), // tighter than RATE_LIMIT_MAX
     RATE_LIMIT_MONEY_WINDOW: z.string().default('1 minute'),
     RECONCILE_INTERVAL_SEC: z.coerce.number().int().min(10).max(3600).default(300), // 5-15 min recommended
@@ -208,10 +224,13 @@ const envSchema = z
     if (data.RATE_LIMIT_MONEY_MAX >= data.RATE_LIMIT_MAX) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['RATE_LIMIT_MONEY_MAX'], message: 'RATE_LIMIT_MONEY_MAX must be tighter than RATE_LIMIT_MAX' });
     }
-    for (const [field, val] of [['WITHDRAWAL_TX_LIMIT', data.WITHDRAWAL_TX_LIMIT], ['WITHDRAWAL_DAILY_LIMIT', data.WITHDRAWAL_DAILY_LIMIT]] as const) {
+    for (const [field, val] of [['WITHDRAWAL_TX_LIMIT', data.WITHDRAWAL_TX_LIMIT], ['WITHDRAWAL_DAILY_LIMIT', data.WITHDRAWAL_DAILY_LIMIT], ['WITHDRAWAL_TX_LIMIT_USD', data.WITHDRAWAL_TX_LIMIT_USD], ['WITHDRAWAL_DAILY_LIMIT_USD', data.WITHDRAWAL_DAILY_LIMIT_USD]] as const) {
       if (!/^\d+(\.\d{1,18})?$/.test(val) || !/^[1-9]/.test(val)) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: field + ' must be a positive decimal string' });
       }
+    }
+    if (parseDecimalSafe(data.WITHDRAWAL_TX_LIMIT_USD) > parseDecimalSafe(data.WITHDRAWAL_DAILY_LIMIT_USD)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WITHDRAWAL_TX_LIMIT_USD'], message: 'WITHDRAWAL_TX_LIMIT_USD must be <= WITHDRAWAL_DAILY_LIMIT_USD' });
     }
     if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['JWT_REFRESH_SECRET'], message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET' });
