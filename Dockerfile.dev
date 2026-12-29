@@ -1,0 +1,11 @@
+# Dev-only image: full toolchain (devDependencies + prisma CLI + tsx).
+# Used by docker-compose `dev` service / devcontainer. NEVER used in production.
+FROM node:20-alpine AS dev
+WORKDIR /workspaces/p2p-marketplace-api
+RUN apk add --no-cache python3 make g++ openssl git bash curl
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY prisma ./prisma
+RUN npx prisma generate
+# Source is bind-mounted at runtime by compose; this layer only pre-warms deps.
+CMD ["sleep", "infinity"]

@@ -1,0 +1,970 @@
+
+import { OrderStatus, Network, AssetCode, Prisma, Role, DepositStatus, LedgerEntryType } from '@prisma/client';
+import prisma from '../utils/prisma.js';
+import { env } from '../config/env.js';
+import { walletService } from './wallet.service.js';
+import { chainService, paidToAddress } from './chain.service.js';
+import { requirePlatformFeeWallet } from '../config/fees.js';
+import { discussionStore } from './discussion.service.js';
+import { requiredConfirmations, explorerTxUrl } from '../config/networks.js';
+import { decryptField } from '../utils/cryptoField.js';
+import { decryptTotpSecret, verifyTotpCode } from '../utils/totp.js';
+import { ledgerBalanceBigInt } from '../utils/ledger.js';
+import { parseDecimalToBigInt, feeAmount, isBelow, bigintToDecimalString } from '../utils/money.js';
+import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
+import { creditPoolDepositTx } from './pool.service.js';
+import { isValidAddressForNetwork, normalizeEvmAddress } from '../utils/address.js';
+import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '../utils/errors.js';
+import { auditLog } from '../utils/audit.js';
+import type { PaymentDetailsInput, FiatSentInput, ConfirmFiatInput, DisputeInput, ResolveDisputeInput, WithdrawalInput, PayoutInput } from '../validators/escrow.js';
+
+type Actor={id:string;role:Role};
+const isStaff=(a:Actor)=>a.role===Role.ADMIN||a.role===Role.MODERATOR;
+function partyRole(order:{buyerId:string;sellerId:string}, actor:Actor){ if(order.buyerId===actor.id) return 'buyer'; if(order.sellerId===actor.id) return 'seller'; if(isStaff(actor)) return 'staff'; return null; }
+async function bump(tx: Prisma.TransactionClient, orderId: string, from: OrderStatus, data: Prisma.OrderUpdateManyMutationInput) {
+  const r = await tx.order.updateMany({ where:{id:orderId,status:from}, data:{...data, version:{increment:1}} });
+  if(r.count===0) throw new ConflictError('Order was modified concurrently or invalid transition - please retry');
+}
+async function ledger(tx: Prisma.TransactionClient, args:{orderId?:string;userId?:string;type:LedgerEntryType;account:string;counter?:string;amount:string;asset:AssetCode;network?:Network;txRef?:string;idem:string;balanceAfter?:string;memo?:string}) {
+  return tx.escrowLedgerEntry.create({ data:{orderId:args.orderId,userId:args.userId,entryType:args.type,account:args.account,counterAccount:args.counter,amount:new Prisma.Decimal(args.amount),asset:args.asset,network:args.network,txRef:args.txRef,idempotencyKey:args.idem,balanceAfter:args.balanceAfter?new Prisma.Decimal(args.balanceAfter):undefined,memo:args.memo} });
+}
+async function redactPaymentDetails(tx: Prisma.TransactionClient, orderId: string) {
+  await tx.orderPaymentDetails.updateMany({where:{orderId},data:{accountNumberEnc:null,ibanEnc:null,redactedAt:new Date(),instructions:null}});
+}
+// Serializable transactions under concurrency legitimately abort with SQLSTATE 40001
+// (Prisma surfaces raw failures as P2010, tx conflicts as P2034). Retry those a few times
+// with jitter; P2002 (unique idempotency key) is a duplicate, not an error to retry.
+const SERIALIZABLE = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, maxWait: 5000, timeout: 15000 } as const;
+function isSerializationConflict(e: any): boolean {
+  const code = String(e?.code ?? '');
+  const msg = String(e?.message ?? '');
+  return code === 'P2034' || ((code === 'P2010' || code === 'P2002') && (msg.includes('40001') || msg.includes('40P01') || /could not serialize|deadlock|write conflict/i.test(msg))) || /could not serialize access due to concurrent update/i.test(msg);
+}
+async function serializableRetry<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      return await prisma.$transaction(fn, SERIALIZABLE);
+    } catch (e: any) {
+      if (isSerializationConflict(e) && attempt < 9) {
+        await new Promise((r) => setTimeout(r, 10 * (attempt + 1) + Math.floor(Math.random() * 20)));
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw new ConflictError('Concurrent transaction - please retry');
+}
+function serializableCredit<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T | { duplicate: true }> {
+  return serializableRetry(fn).catch((e: any) => {
+    if (e?.code === 'P2002' || isSerializationConflict(e)) return { duplicate: true } as T | { duplicate: true };
+    throw e;
+  });
+}
+type StepUpResult = { lastStep: bigint | null; step: bigint | null };
+export class EscrowService {
+
+  async ensureWalletAccount(userId: string) { return prisma.walletAccount.upsert({ where: { userId }, update: {}, create: { userId } }); }
+
+  /**
+   * TOTP step-up (Part 7): verifies a fresh code WITHOUT consuming it.
+   * Required when `required` is true (global env flag) OR the user has TOTP enabled.
+   * Callers must consume via consumeStepUpTx AFTER all business checks pass (same tx),
+   * so failed validation/velocity checks never burn a code. No side effects here.
+   */
+  private async assertStepUpTx(tx: Prisma.TransactionClient, userId: string, code: string | undefined, required: boolean, message: string): Promise<StepUpResult> {
+    const user = await tx.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: { totpEnabledAt: true, totpSecretEnc: true, totpLastStep: true },
+    });
+    const must = required || Boolean(user.totpEnabledAt);
+    if (!must) return { lastStep: user.totpLastStep, step: null };
+    if (!user.totpEnabledAt || !user.totpSecretEnc) throw new ValidationError('Authenticator app (TOTP) must be enabled before this action - enable two-factor authentication in your account settings');
+    if (!code) throw new ValidationError(message + ': a fresh authenticator code is required');
+    const match = verifyTotpCode(decryptTotpSecret(user.totpSecretEnc), code, user.totpLastStep);
+    if (!match.matched || match.step === null) throw new ValidationError(message + ': invalid or previously used authenticator code');
+    return { lastStep: user.totpLastStep, step: match.step };
+  }
+
+  /** Consume a verified step-up code atomically inside the caller's transaction (anti-replay). */
+  private async consumeStepUpTx(tx: Prisma.TransactionClient, userId: string, totp: StepUpResult): Promise<void> {
+    if (totp.step === null) return;
+    const consumed = await tx.user.updateMany({
+      where: { id: userId, totpLastStep: totp.lastStep },
+      data: { totpLastStep: totp.step },
+    });
+    if (consumed.count === 0) throw new ConflictError('Authenticator code was used concurrently; request a new code');
+  }
+  async registerPayoutAddress(userId: string, input: PayoutInput) {
+    walletService.assertAssetOnNetwork(input.network, input.asset);
+    if (!isValidAddressForNetwork(input.network, input.address)) throw new ValidationError('Invalid destination address for ' + input.network);
+    if (input.network === Network.ETHEREUM || input.network === Network.BSC || input.network === Network.SEPOLIA) input = { ...input, address: normalizeEvmAddress(input.address) };
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, totpEnabledAt: true, totpSecretEnc: true, totpLastStep: true },
+    });
+    if (!user) throw new NotFoundError('User not found');
+
+    // Step-up required globally (TOTP_STEP_UP_REQUIRED) or whenever the user has TOTP enabled.
+    const stepUpRequired = env.TOTP_STEP_UP_REQUIRED || Boolean(user.totpEnabledAt) || Boolean(input.totpCode);
+    if (stepUpRequired) {
+      if (!user.totpEnabledAt || !user.totpSecretEnc) {
+        throw new ValidationError('Authenticator app (TOTP) must be enabled before registering a payout address - enable two-factor authentication in your account settings');
+      }
+      if (!input.totpCode) throw new ValidationError('A fresh authenticator code is required to register or change a payout address');
+      const check = verifyTotpCode(decryptTotpSecret(user.totpSecretEnc), input.totpCode, user.totpLastStep);
+      if (!check.matched || check.step === null) throw new ValidationError('Invalid or previously used authenticator code');
+      const consumed = await prisma.user.updateMany({
+        where: { id: userId, totpLastStep: user.totpLastStep },
+        data: { totpLastStep: check.step },
+      });
+      if (consumed.count === 0) throw new ConflictError('Authenticator code was used concurrently; request a new code');
+    }
+
+    return prisma.payoutAddress.upsert({
+      where: { userId_network_asset_address: { userId, network: input.network, asset: input.asset, address: input.address } },
+      update: { label: input.label },
+      create: { userId, network: input.network, asset: input.asset, address: input.address, label: input.label },
+    });
+  }
+  async walletBalance(userId: string, network: Network, asset: AssetCode) {
+    return bigintToDecimalString(await ledgerBalanceBigInt(prisma, { userId, network, asset }));
+  }
+  async topUpIntent(userId: string, network: Network, asset: AssetCode) {
+    await this.ensureWalletAccount(userId); walletService.assertAssetOnNetwork(network, asset);
+    const addr = await walletService.freshDepositAddress(userId, network, asset);
+    const intent = await prisma.depositIntent.create({ data: { userId, depositAddressId: addr.id, network, asset, requiredConfirmations: requiredConfirmations(network), expiresAt: new Date(Date.now() + env.DEPOSIT_EXPIRY_MINUTES * 60000) } });
+    return { depositAddress: addr.address, intentId: intent.id, network, asset, kind: 'TOPUP' };
+  }
+  async claimDepositByTxHash(userId: string, a: { txHash: string; network: Network; asset: AssetCode; intentId?: string }) {
+    if (env.CHAIN_PROVIDER !== 'real') throw new ValidationError('Browser txHash claims require CHAIN_PROVIDER=real (mock mode uses signed webhooks)');
+    const verified = await chainService.verifyTx(a.network, a.txHash, a.asset);
+    if (verified.asset !== a.asset) throw new ValidationError('Asset mismatch on-chain');
+    const addrRow = await prisma.depositAddress.findFirst({ where: { userId, address: verified.toAddress } });
+    if (!addrRow) throw new ValidationError('Tx destination is not a deposit address of this user');
+    return this.creditTopUp({ userId, txHash: a.txHash, network: a.network, asset: a.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: a.intentId });
+  }
+  async creditTopUp(a: { userId: string; txHash: string; network: Network; asset: AssetCode; receivedAmount: string; confirmations: number; toAddress: string; intentId?: string }) {
+    // Never credit amounts or recipients from webhook payloads; verify every tx against the configured node.
+    const verified = await chainService.verifyTx(a.network, a.txHash, a.asset);
+    if (verified.asset !== a.asset) throw new ValidationError('Asset mismatch on-chain');
+    a = { ...a, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress };
+    const required = requiredConfirmations(a.network);
+    return serializableCredit(async (tx) => {
+      // Lock matching intent row when provided (reduces concurrent credit races)
+      if (a.intentId) {
+        await tx.$executeRaw`SELECT id FROM "DepositIntent" WHERE id = ${a.intentId} FOR UPDATE`;
+      }
+      const existing = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'deposit:' + a.network + ':' + a.txHash } });
+      if (existing) return { duplicate: true };
+      let intent = a.intentId ? await tx.depositIntent.findFirst({ where: { id: a.intentId, userId: a.userId } }) : await tx.depositIntent.findFirst({ where: { userId: a.userId, network: a.network, asset: a.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] } }, orderBy: { createdAt: 'asc' } });
+      if (!intent) throw new ValidationError('No matching top-up intent');
+      if (intent.network !== a.network || intent.asset !== a.asset) throw new ValidationError('Deposit intent network or asset mismatch');
+      if (intent.depositAddressId) {
+        const expectedAddress = await tx.depositAddress.findUnique({ where: { id: intent.depositAddressId } });
+        if (!expectedAddress || expectedAddress.address.toLowerCase() !== a.toAddress.toLowerCase()) throw new ValidationError('Verified deposit recipient does not match the user deposit address');
+      } else if (intent.kind !== 'POOL') {
+        throw new ValidationError('Deposit intent is not bound to a wallet address');
+      }
+      // Multi-output txs (esp. BTC payment+change): credit ONLY the sum paying the
+      // expected deposit address, never the tx total. verified.outputs is populated
+      // by the BTC/XMR verifiers; other chains report a single native transfer.
+      if (verified.outputs?.length) {
+        const expectedAddr = intent.depositAddressId ? (await tx.depositAddress.findUnique({ where: { id: intent.depositAddressId } }))?.address ?? a.toAddress : a.toAddress;
+        const paid = paidToAddress(verified, expectedAddr);
+        if (paid <= 0n) throw new ValidationError('Verified deposit has no output paying the expected deposit address');
+        a = { ...a, receivedAmount: bigintToDecimalString(paid), toAddress: expectedAddr };
+      }
+      if (a.confirmations < required) { await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.CONFIRMING, receivedAmount: new Prisma.Decimal(a.receivedAmount), txHash: a.txHash, confirmations: a.confirmations, explorerUrl: explorerTxUrl(a.network, a.txHash) } }); return { confirming: true, intent }; }
+      if ((intent as {kind?:string}).kind === 'POOL') {
+        const exp = (intent as {expectedAmount?: unknown}).expectedAmount;
+        const { amountsEqual: poolAmtEq } = await import('../utils/poolMath.mjs');
+        if (exp != null && poolAmtEq(String(exp), a.receivedAmount)) {
+          return creditPoolDepositTx(tx, { intentId: intent.id, userId: a.userId, txHash: a.txHash, network: a.network, asset: a.asset, receivedAmount: a.receivedAmount, confirmations: a.confirmations });
+        }
+        const fallback = await tx.depositIntent.findFirst({ where: { userId: a.userId, network: a.network, asset: a.asset, kind: 'TOPUP', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] } }, orderBy: { createdAt: 'asc' } });
+        if (!fallback) { await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.FAILED, receivedAmount: new Prisma.Decimal(a.receivedAmount), txHash: a.txHash, confirmations: a.confirmations, failureReason: 'Pool deposit amount is not an exact fixed denomination; not credited to pool' } }); return { rejected: true, reason: 'wrong pool denomination' }; }
+        intent = fallback;
+      }
+      const fee = feeAmount(a.receivedAmount, env.ESCROW_FEE_BPS);
+      try {
+        await ledger(tx, { userId: a.userId, type: LedgerEntryType.DEPOSIT_CREDIT, account: 'user:' + a.userId + ':available', counter: 'deposit:' + a.txHash, amount: a.receivedAmount, asset: a.asset, network: a.network, txRef: a.txHash, idem: 'deposit:' + a.network + ':' + a.txHash, memo: 'top-up credit (server-verified)' });
+      } catch (e: any) {
+        // Unique violation on idempotencyKey = concurrent worker already credited this tx
+        if (e?.code === 'P2002') return { duplicate: true };
+        throw e;
+      }
+      await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.CREDITED, receivedAmount: new Prisma.Decimal(a.receivedAmount), txHash: a.txHash, confirmations: a.confirmations, requiredConfirmations: required, explorerUrl: explorerTxUrl(a.network, a.txHash), creditedAt: new Date(), feeAmount: new Prisma.Decimal(fee) } });
+      await auditLog(tx, { actorId: a.userId, action: 'DEPOSIT_CREDIT_TOPUP', entityType: 'DepositIntent', entityId: intent.id, userId: a.userId, amount: a.receivedAmount, asset: a.asset, network: a.network, details: { txHash: a.txHash } });
+      return { credited: true, intent };
+    });
+  }
+  async fundOrderFromBalance(orderId: string, actor: Actor) {
+    walletService.assertEscrowAvailable();
+    const order = await prisma.order.findUnique({ where: { id: orderId } }); if (!order) throw new NotFoundError('Order not found');
+    if (actor.id !== order.sellerId) throw new ForbiddenError('Seller funds escrow from balance');
+    if (order.status !== OrderStatus.AWAITING_DEPOSIT) throw new ValidationError('Order not awaiting deposit');
+    if (!order.escrowNetwork || !order.escrowAsset || !order.expectedCryptoAmount) throw new ValidationError('Escrow terms not set');
+    const net = order.escrowNetwork as Network; const asset = order.escrowAsset as AssetCode; const amt = order.expectedCryptoAmount.toString();
+    // Balance check + lock must be atomic: checking outside the tx lets a
+    // concurrent withdrawal (or a second fund) spend the same balance twice.
+    // Serializable tx + in-tx SUM recheck (mirrors requestWithdrawal).
+    return serializableRetry(async (tx) => {
+      // In-tx read (through the tx client, not the global client) so concurrent
+      // withdrawal/fund attempts serialize against this snapshot.
+      const balBig = await ledgerBalanceBigInt(tx, { userId: order.sellerId, asset, network: net });
+      if (balBig < parseDecimalToBigInt(amt)) throw new ValidationError('Insufficient preloaded balance: have ' + bigintToDecimalString(balBig) + ' need ' + amt);
+      await ledger(tx, { orderId, userId: order.sellerId, type: LedgerEntryType.ESCROW_LOCK, account: 'escrow:' + orderId, counter: 'user:' + order.sellerId + ':available', amount: amt, asset, network: net, txRef: 'balance_lock_' + orderId, idem: 'lock-balance:' + orderId, memo: 'funded from preloaded balance' });
+      await bump(tx, orderId, order.status, { status: OrderStatus.CRYPTO_LOCKED, lockedAmount: new Prisma.Decimal(amt), lockedTxHash: 'balance_lock_' + orderId, fiatExpiresAt: new Date(Date.now() + env.FIAT_EXPIRY_MINUTES * 60000) });
+      return tx.order.findUniqueOrThrow({ where: { id: orderId } });
+    });
+  }
+  async requestWithdrawal(userId: string, input: WithdrawalInput) {
+    walletService.assertAssetOnNetwork(input.network, input.asset);
+    if (!isValidAddressForNetwork(input.network, input.toAddress)) throw new ValidationError('Invalid destination address for ' + input.network);
+    if (input.network === Network.ETHEREUM || input.network === Network.BSC || input.network === Network.SEPOLIA) input = { ...input, toAddress: normalizeEvmAddress(input.toAddress) };
+    await this.ensureWalletAccount(userId);
+    const userRow = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { isBanned: true, bannedUntil: true } });
+    if (userRow.isBanned || (userRow.bannedUntil && userRow.bannedUntil > new Date())) throw new ForbiddenError('Account is banned');
+    const amtStr = input.amount;
+    const amtBig = parseDecimalToBigInt(amtStr);
+    // Serializable tx: duplicate check first (idempotent replays never burn a TOTP code),
+    // then TOTP step-up verify (consume only after all checks pass), velocity caps,
+    // balance re-check, debit ledger exactly once — all before any broadcast is attempted.
+    return serializableRetry(async (tx) => {
+      const existingLedger = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdraw:' + input.idempotencyKey } });
+      if (existingLedger) {
+        const w = await tx.withdrawal.findFirst({ where: { idempotencyKey: input.idempotencyKey } });
+        if (!w || w.userId !== userId) throw new ValidationError('idempotencyKey already used by another account');
+        return { duplicate: true, withdrawal: w };
+      }
+      const totp = await this.assertStepUpTx(tx, userId, input.totpCode, env.TOTP_STEP_UP_REQUIRED, 'Two-factor authentication (TOTP) is required before withdrawing funds');
+      const acct = await tx.walletAccount.findUniqueOrThrow({ where: { userId } });
+      if (acct.status !== 'ACTIVE') throw new ForbiddenError('Wallet account is not active');
+      // Velocity: per-transaction cap + rolling 24h cap (env caps win if tighter than row caps).
+      const txCap = parseDecimalToBigInt(env.WITHDRAWAL_TX_LIMIT);
+      if (amtBig > txCap) throw new ValidationError(`Withdrawal amount ${amtStr} exceeds per-transaction limit ${env.WITHDRAWAL_TX_LIMIT}`);
+      const now = new Date();
+      const windowStart = acct.dailyWindowStart && now.getTime() - acct.dailyWindowStart.getTime() < 24 * 3600 * 1000 ? acct.dailyWindowStart : now;
+      const dailySoFar = windowStart === acct.dailyWindowStart ? parseDecimalToBigInt(acct.dailyWithdrawn.toString()) : 0n;
+      const dailyCap = (() => { const envCap = parseDecimalToBigInt(env.WITHDRAWAL_DAILY_LIMIT); const rowCap = parseDecimalToBigInt(acct.dailyLimit.toString()); return rowCap > 0n && rowCap < envCap ? rowCap : envCap; })();
+      if (dailySoFar + amtBig > dailyCap) throw new ValidationError(`Withdrawal would exceed rolling 24h limit ${bigintToDecimalString(dailyCap)} (already withdrawn ${bigintToDecimalString(dailySoFar)} in window)`);
+      const claimed = await tx.walletAccount.updateMany({
+        where: { id: acct.id, version: acct.version, status: 'ACTIVE' },
+        data: { version: { increment: 1 }, dailyWithdrawn: new Prisma.Decimal(bigintToDecimalString(dailySoFar + amtBig)), dailyWindowStart: windowStart },
+      });
+      if (claimed.count === 0) throw new ConflictError('Concurrent withdrawal - please retry');
+      const _b = await ledgerBalanceBigInt(tx, { userId, asset: input.asset, network: input.network });
+      if (_b < amtBig) throw new ValidationError('Insufficient balance (in-transaction recheck): have ' + bigintToDecimalString(_b) + ' need ' + amtStr);
+      await this.consumeStepUpTx(tx, userId, totp);
+      const w = await tx.withdrawal.create({ data: { userId, walletAccountId: acct.id, network: input.network, asset: input.asset, amount: new Prisma.Decimal(amtStr), toAddress: input.toAddress, idempotencyKey: input.idempotencyKey } });
+      const entry = await ledger(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'withdrawal:' + w.id, amount: amtStr, asset: input.asset, network: input.network, txRef: w.id, idem: 'withdraw:' + input.idempotencyKey, memo: 'withdrawal debit (claim before broadcast)' });
+      await tx.withdrawal.update({ where: { id: w.id }, data: { ledgerRef: entry.id } });
+      await auditLog(tx, { actorId: userId, action: 'WITHDRAWAL_REQUESTED', entityType: 'Withdrawal', entityId: w.id, userId, ledgerEntryId: entry.id, amount: amtStr, asset: input.asset, network: input.network, details: { idempotencyKey: input.idempotencyKey } });
+      setImmediate(async () => { try { const jm = await import('./job.service.js'); await jm.jobService.enqueue('BROADCAST_WITHDRAWAL', { withdrawalId: w.id }); } catch {} });
+      return { withdrawal: w };
+    });
+  }
+  /** Watcher entry: server-verify tx via ChainService, find owner+intent by address, credit once. */
+  async handleScanTransfer(t: { txHash: string; network: Network; asset: AssetCode; toAddress: string }) {
+    // BTC: verify against the scanned address so multi-output txs credit exactly
+    // what paid our address. Attribution starts from the exact destination address
+    // row (per-user HD address; XMR per-user subaddress) — never from the amount.
+    const verified = await chainService.verifyTx(t.network, t.txHash, t.asset, t.toAddress);
+    if (verified.asset !== t.asset) throw new ValidationError('Asset mismatch on-chain');
+    const addrRow = await prisma.depositAddress.findFirst({ where: { address: verified.toAddress, network: t.network } });
+    // Resolve owner by exact address first; fall back to any address row for this user/network (shared-address model).
+    const ownerRow = addrRow ?? await prisma.depositAddress.findFirst({ where: { address: verified.toAddress } });
+    const userId = ownerRow?.userId;
+    if (!userId) throw new ValidationError('No deposit address owner for tx destination');
+    const now = new Date();
+    const intents = await prisma.depositIntent.findMany({ where: { userId, network: t.network, asset: t.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], ...(ownerRow ? { depositAddressId: ownerRow.id } : {}) }, orderBy: { createdAt: 'asc' }, take: 100 });
+    const { matchIncoming } = await import('../utils/tierMatch.js');
+    const matched = matchIncoming(intents as never, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId });
+    if (matched?.orderId) return this.processVerifiedDeposit({ orderId: matched.orderId as string, txHash: t.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress });
+    return this.creditTopUp({ userId, txHash: t.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: matched?.id });
+  }
+  /**
+   * Mark a withdrawal FAILED and reverse its claim debit exactly once
+   * (idempotency key withdrawal-reversal:<id>, same key the reconciler uses),
+   * restoring the rolling daily-withdrawn tally. Safe to call repeatedly.
+   */
+  private async failWithdrawalWithReversal(withdrawalId: string, reason: string): Promise<void> {
+    const w = await prisma.withdrawal.findUnique({ where: { id: withdrawalId } });
+    if (!w || w.status !== 'BROADCAST' || w.txHash) return; // only claimed-but-unsent rows
+    await prisma.$transaction(async (tx) => {
+      const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdrawal-reversal:' + w.id } });
+      if (!already) {
+        await ledger(tx, { userId: w.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + w.userId + ':available', counter: 'withdrawal:' + w.id, amount: w.amount.toString(), asset: w.asset, network: w.network, txRef: w.id, idem: 'withdrawal-reversal:' + w.id, memo: 'broadcast failure reversal of withdrawal debit: ' + reason.slice(0, 200) });
+        const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
+        if (acct) {
+          const restored = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(w.amount.toString());
+          await tx.walletAccount.update({ where: { id: acct.id }, data: { dailyWithdrawn: new Prisma.Decimal(restored > 0n ? bigintToDecimalString(restored) : '0') } });
+        }
+      }
+      await tx.withdrawal.update({ where: { id: w.id }, data: { status: 'FAILED', failureReason: reason } });
+      await auditLog(tx, { actorId: 'system', actorRole: 'SYSTEM', action: 'WITHDRAWAL_FAILED_REVERSED', entityType: 'Withdrawal', entityId: w.id, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { reason: reason.slice(0, 300), reversed: !already } });
+    });
+  }
+  /** Broadcast one pending withdrawal from the owner's derived wallet (real signing). */
+  async broadcastWithdrawal(withdrawalId: string) {
+    // CLAIM-FIRST pattern: never broadcast while the row is still PENDING.
+    // 1) Atomically claim PENDING -> BROADCAST inside a short DB transaction.
+    // 2) Broadcast OUTSIDE any DB transaction (never hold locks across RPC).
+    // 3) Record txHash / CONFIRMED. If crash happens after (2) but before (3),
+    //    a retry sees status=BROADCAST and will NOT re-send; reconciliation
+    //    job can discover the on-chain tx later.
+    const claimed = await serializableRetry(async (tx) => {
+      const w = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
+      if (!w) throw new NotFoundError('Withdrawal not found');
+      if (w.status === 'CONFIRMED' && w.txHash) return { alreadyDone: true as const, withdrawal: w };
+      if (w.status === 'BROADCAST' && w.txHash) return { alreadyDone: true as const, withdrawal: w };
+      if (w.status === 'FAILED' || w.status === 'REJECTED') return { alreadyDone: true as const, withdrawal: w };
+      if (w.txHash) {
+        // Has hash but not CONFIRMED — try verify and upgrade
+        return { alreadyDone: true as const, withdrawal: w, needsVerify: true as const };
+      }
+      if (w.status === 'BROADCAST' && !w.txHash) {
+        // Already claimed by a previous attempt that crashed before recording hash.
+        // Do NOT re-broadcast; return so caller/reconciler can handle.
+        return { alreadyDone: true as const, withdrawal: w, stuckBroadcast: true as const };
+      }
+      const updated = await tx.withdrawal.updateMany({
+        where: { id: withdrawalId, status: 'PENDING' },
+        data: { status: 'BROADCAST', broadcastClaimedAt: new Date(), broadcastAttempts: { increment: 1 } },
+      });
+      if (updated.count === 0) throw new ConflictError('Withdrawal already claimed or not PENDING');
+      return { alreadyDone: false as const, withdrawal: w };
+    });
+
+    if (claimed.alreadyDone) {
+      if ((claimed as any).needsVerify && claimed.withdrawal.txHash) {
+        const v = await chainService.verifyTx(claimed.withdrawal.network, claimed.withdrawal.txHash, claimed.withdrawal.asset).catch(() => null);
+        if (v) {
+          const w = await prisma.withdrawal.update({ where: { id: withdrawalId }, data: { status: 'CONFIRMED' } });
+          return { duplicate: true, withdrawal: w };
+        }
+      }
+      return { duplicate: true, withdrawal: claimed.withdrawal };
+    }
+
+    // Broadcast OUTSIDE the transaction
+    let txHash: string;
+    try {
+      const sent = await walletService.providerRef.send({
+        fromUserId: claimed.withdrawal.userId,
+        network: claimed.withdrawal.network,
+        asset: claimed.withdrawal.asset,
+        amount: claimed.withdrawal.amount.toString(),
+        toAddress: claimed.withdrawal.toAddress,
+        correlationId: 'withdrawal_' + withdrawalId,
+      });
+      txHash = sent.txHash;
+    } catch (err) {
+      // The broadcast definitively failed (signer/client error before any
+      // txHash exists). Reverse the claim debit exactly once in the same step
+      // that marks FAILED -- otherwise the reconciler never revisits FAILED
+      // rows and the user's balance stays debited forever.
+      const reason = (err instanceof Error ? err.message : 'broadcast failed').slice(0, 500);
+      await this.failWithdrawalWithReversal(withdrawalId, reason).catch(() => undefined);
+      throw err;
+    }
+
+    const final = await prisma.withdrawal.update({
+      where: { id: withdrawalId },
+      data: { status: 'CONFIRMED', txHash },
+    });
+    return { withdrawal: final };
+  }
+  async settleBatch(actor: Actor, network: Network, asset: AssetCode, withdrawalIds: string[], memo?: string, totpCode?: string) {
+    if (!isStaff(actor)) throw new ForbiddenError('Staff only');
+    // Validate + claim inside tx first; broadcast OUTSIDE the tx (never hold a DB tx across RPC),
+    // then record hashes. Each withdrawal pays from its owner's derived wallet (real signing).
+    // Staff step-up: required when the staff account has TOTP enabled (no partial side effects).
+    const claimed = await serializableRetry(async (tx) => {
+      const totp = await this.assertStepUpTx(tx, actor.id, totpCode, false, 'Staff TOTP step-up is required for settlement batches');
+      const batch = await tx.settlementBatch.create({ data: { network, asset, memo } });
+      let total = 0n; let count = 0; const items: Array<{ id: string; userId: string; amount: string; toAddress: string }> = [];
+      for (const wid of withdrawalIds) {
+        const w = await tx.withdrawal.findFirst({ where: { id: wid, network, asset, status: 'PENDING', batchId: null } });
+        if (!w) throw new ValidationError('Withdrawal not settleable: ' + wid);
+        total += parseDecimalToBigInt(w.amount.toString()); count++;
+        items.push({ id: w.id, userId: w.userId, amount: w.amount.toString(), toAddress: w.toAddress });
+        await tx.withdrawal.update({ where: { id: wid }, data: { status: 'BROADCAST', batchId: batch.id, broadcastClaimedAt: new Date(), broadcastAttempts: { increment: 1 } } });
+        await auditLog(tx, { actorId: actor.id, actorRole: actor.role, action: 'BATCH_WITHDRAWAL_CLAIM', entityType: 'Withdrawal', entityId: w.id, userId: w.userId, amount: w.amount.toString(), asset, network, details: { batchId: batch.id } });
+      }
+      await this.consumeStepUpTx(tx, actor.id, totp);
+      await tx.settlementBatch.update({ where: { id: batch.id }, data: { totalAmount: new Prisma.Decimal(bigintToDecimalString(total)), itemCount: count, status: 'CLOSED' } });
+      return { batchId: batch.id, items, total: bigintToDecimalString(total) };
+    });
+    let lastHash = ''; let allOk = true; const failures: string[] = [];
+    if (!env.SIGNER_ENABLED) {
+      throw new ValidationError('Settlement broadcast requires SIGNER_ENABLED=true (real on-chain sends; use Sepolia for testnets)');
+    }
+    for (const it of claimed.items) {
+      try {
+        const sent = await walletService.providerRef.send({ fromUserId: it.userId, network, asset, amount: it.amount, toAddress: it.toAddress, correlationId: 'withdrawal_' + it.id });
+        await prisma.withdrawal.update({ where: { id: it.id }, data: { txHash: sent.txHash } });
+        lastHash = sent.txHash;
+      } catch (err) {
+        allOk = false;
+        failures.push(it.id + ': ' + (err instanceof Error ? err.message : 'send failed'));
+        await this.failWithdrawalWithReversal(it.id, (err instanceof Error ? err.message : 'send failed').slice(0, 500)).catch(() => undefined);
+      }
+    }
+    await prisma.settlementBatch.update({ where: { id: claimed.batchId }, data: { status: allOk ? 'SETTLED' : 'OPEN', payoutTxHash: lastHash || null, ...(allOk ? {} : { memo: ((memo ?? '') + ' PARTIAL-FAIL: ' + failures.join('; ')).slice(0, 500) }) } });
+    return prisma.settlementBatch.findUniqueOrThrow({ where: { id: claimed.batchId }, include: { withdrawals: true } });
+  }
+  // Client chooses network/asset at order setup; snapshot BEFORE payment-details gate.
+  async setupOrder(orderId:string, actor:Actor, network:Network, asset:AssetCode, amount: string, payoutAddress?:string) {
+    walletService.assertEscrowAvailable();
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role||role==='staff') throw new ForbiddenError('Order party required');
+    if(role!=='seller') throw new ForbiddenError('Only the seller approves escrow setup (must have funds to lock)');
+    if(order.status!==OrderStatus.ACCEPTED) throw new ValidationError('Seller must approve the order (ACCEPTED) before escrow setup');
+    walletService.assertAssetOnNetwork(network,asset);
+    if(parseDecimalToBigInt(amount)<=0n) throw new ValidationError('Amount must be positive');
+    const buyerPayout = payoutAddress ?? order.buyerPayoutAddress ?? undefined;
+    if (buyerPayout && !isValidAddressForNetwork(network, buyerPayout)) throw new ValidationError('Invalid buyer payout address for ' + network);
+    // P2P model: fiat is exchanged OFF-platform between the two parties (coordinated in chat).
+    // No bank-details submission gate: seller setup goes straight to AWAITING_DEPOSIT so the
+    // seller can lock crypto as the guarantee, buyer sends fiat off-platform, seller confirms.
+    const addr=await walletService.getOrCreateDepositAddress(order.sellerId, network, asset);
+    return serializableRetry(async tx=>{
+      // Release destination must be the buyer's TOTP-gated preregistered payout address,
+      // never an arbitrary address supplied by the seller at setup time.
+      let resolvedPayout = buyerPayout;
+      if (payoutAddress) {
+        const prereg = await tx.payoutAddress.findFirst({ where: { userId: order.buyerId, network, asset, address: payoutAddress } });
+        if (!prereg) throw new ValidationError('Payout address must be preregistered by the buyer with TOTP step-up');
+        resolvedPayout = prereg.address;
+      } else if (!resolvedPayout) {
+        const prereg = await tx.payoutAddress.findFirst({ where: { userId: order.buyerId, network, asset }, orderBy: { createdAt: 'desc' } });
+        if (prereg) resolvedPayout = prereg.address;
+      }
+      await bump(tx,orderId,order.status as OrderStatus,{status:OrderStatus.AWAITING_DEPOSIT,escrowNetwork:network,escrowAsset:asset,expectedCryptoAmount:new Prisma.Decimal(amount),fiatPriceSnapshot:order.fiatPriceSnapshot??undefined,fiatCurrency:order.fiatCurrency??undefined,buyerPayoutAddress:resolvedPayout,depositExpiresAt:new Date(Date.now()+env.DEPOSIT_EXPIRY_MINUTES*60000)});
+      await tx.escrowDiscussion.upsert({where:{orderId},update:{destroyedAt:null},create:{orderId,buyerId:order.buyerId,sellerId:order.sellerId}});
+      const intent=await tx.depositIntent.create({data:{orderId,userId:order.sellerId,depositAddressId:addr.id,network,asset,expectedAmount:new Prisma.Decimal(amount) as never,requiredConfirmations:requiredConfirmations(network),expiresAt:new Date(Date.now()+env.DEPOSIT_EXPIRY_MINUTES*60000)}});
+      const o=await tx.order.findUniqueOrThrow({where:{id:orderId}});
+      return {...o,depositAddress:addr.address,intentId:intent.id};
+    });
+  }
+  async submitPaymentDetails(orderId:string, actor:Actor, _input:PaymentDetailsInput) {
+    void _input;
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role||role==='staff') throw new ForbiddenError('Access denied');
+    // P2P model: fiat payment details are NEVER collected by the platform. Parties exchange
+    // them off-platform (e.g. in chat at their own risk, outside escrow). This endpoint is
+    // retained only so old clients get a clear message instead of a silent success.
+    throw new ValidationError('P2P: fiat is paid off-platform - the platform does not collect bank details. Coordinate payment method with the other party in chat.');
+  }
+  async getPaymentDetails(orderId:string, actor:Actor) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role) throw new ForbiddenError('Access denied');
+    if(isStaff(actor)&&role==='staff'){ const open=await prisma.dispute.findFirst({where:{orderId,status:'OPEN'}}); if(!open) throw new ForbiddenError('Staff payment-details access requires open dispute'); }
+    const pd=await prisma.orderPaymentDetails.findUnique({where:{orderId}}); if(!pd) throw new NotFoundError('Payment details not submitted yet');
+    // Decrypted only to the two counterparties (service-level authz), never logged.
+    return {id:pd.id,method:pd.method,accountHolder:pd.accountHolder,bankName:pd.bankName,accountNumber:pd.accountNumberEnc?decryptField(pd.accountNumberEnc):undefined,iban:pd.ibanEnc?decryptField(pd.ibanEnc):undefined,accountMasked:pd.accountMasked,currency:pd.currency,instructions:pd.instructions??undefined,confirmedByBuyerAt:pd.confirmedByBuyerAt};
+  }
+  async confirmPaymentDetails(orderId:string, actor:Actor) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    if(actor.id!==order.buyerId) throw new ForbiddenError('Buyer confirms payment details');
+    // P2P: no bank-details gate. After seller setup this is a harmless acknowledgement
+    // returning current escrow terms; fiat itself is paid off-platform between parties.
+    if(order.status===OrderStatus.AWAITING_DEPOSIT||order.status===OrderStatus.CRYPTO_LOCKED||order.status===OrderStatus.FIAT_SENT){
+      const intent=await prisma.depositIntent.findFirst({where:{orderId},orderBy:{createdAt:'asc'}});
+      return {orderId,status:order.status,network:order.escrowNetwork,asset:order.escrowAsset,expectedAmount:(order.expectedCryptoAmount as never as {toString():string}|null)?.toString(),intentId:intent?.id,expiresAt:intent?.expiresAt,note:'P2P: fiat is paid off-platform; no bank details are collected'};
+    }
+    throw new ValidationError('Escrow not set up yet; seller must approve + setup first (fiat is paid off-platform)');
+  }
+  async getDepositIntent(intentId:string, actor:Actor) {
+    const i=await prisma.depositIntent.findUnique({where:{id:intentId}}); if(!i) throw new NotFoundError('Deposit intent not found');
+    if(i.userId!==actor.id && !isStaff(actor)){ if(i.orderId){ const o=await prisma.order.findUnique({where:{id:i.orderId}}); if(!o||(o.buyerId!==actor.id&&o.sellerId!==actor.id&&!isStaff(actor))) throw new ForbiddenError('Access denied'); } else throw new ForbiddenError('Access denied'); }
+    return i;
+  }
+  /** Core credit path — called ONLY by verified webhook job processor. Idempotent via ledger unique key + intent txHash unique. */
+  async processVerifiedDeposit(args:{orderId:string;txHash:string;network:Network;asset:AssetCode;receivedAmount:string;confirmations:number;toAddress:string}) {
+    const order=await prisma.order.findUnique({where:{id:args.orderId}}); if(!order) throw new NotFoundError('Order not found');
+    if(order.escrowNetwork&&order.escrowNetwork!==args.network) throw new ValidationError('Wrong network deposit');
+    if(order.escrowAsset&&order.escrowAsset!==args.asset) throw new ValidationError('Wrong asset deposit');
+    const verified = await chainService.verifyTx(args.network, args.txHash, args.asset);
+    if (verified.asset !== args.asset) throw new ValidationError('Asset mismatch on-chain');
+    args = { ...args, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress };
+    const expected=order.expectedCryptoAmount?.toString()??'0';
+    const required=order.escrowNetwork?requiredConfirmations(order.escrowNetwork):0;
+    let underpaid=isBelow(args.receivedAmount,expected);
+    const nowExpired=order.depositExpiresAt&&order.depositExpiresAt<new Date()&&order.status===OrderStatus.AWAITING_DEPOSIT;
+    // Fee-on-transfer: credit RECEIVED amount only.
+    let fee=feeAmount(args.receivedAmount, env.ESCROW_FEE_BPS);
+    return serializableCredit(async tx=>{
+      // intent dedupe: unique(network,txHash)
+      const intent=await tx.depositIntent.findFirst({where:{orderId:args.orderId,network:args.network}});
+      if(!intent) throw new ValidationError('No deposit intent for order');
+      const expectedAddress = intent.depositAddressId ? await tx.depositAddress.findUnique({where:{id:intent.depositAddressId}}) : null;
+      if (!expectedAddress || expectedAddress.network !== args.network || expectedAddress.asset !== args.asset) throw new ValidationError('Order escrow address/network/asset mismatch');
+      // Multi-output txs: credit only what pays THIS order's escrow address and
+      // recompute underpayment against that figure.
+      if (verified.outputs?.length) {
+        const paid = paidToAddress(verified, expectedAddress.address);
+        if (paid <= 0n) throw new ValidationError('Verified deposit has no output paying the order escrow address');
+        args = { ...args, receivedAmount: bigintToDecimalString(paid), toAddress: expectedAddress.address };
+        underpaid = isBelow(args.receivedAmount, expected);
+        fee = feeAmount(args.receivedAmount, env.ESCROW_FEE_BPS);
+      } else if (expectedAddress.address.toLowerCase() !== args.toAddress.toLowerCase()) {
+        throw new ValidationError('Verified deposit recipient does not match the order escrow address');
+      }
+      const existingLedger=await tx.escrowLedgerEntry.findUnique({where:{idempotencyKey:'deposit:'+args.network+':'+args.txHash}});
+      if(existingLedger) return {duplicate:true,intent};
+      const explorer=explorerTxUrl(args.network,args.txHash);
+      if(nowExpired){ await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.EXPIRED,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,explorerUrl:explorer,failureReason:'deposit window expired'}}); return {expired:true,intent}; }
+      if(args.confirmations<required){ await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.CONFIRMING,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,explorerUrl:explorer}}); return {confirming:true,intent}; }
+      if(underpaid){ await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.UNDERPAID,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,explorerUrl:explorer,feeAmount:new Prisma.Decimal(fee),failureReason:'underpayment: received '+args.receivedAmount+' expected '+expected}});
+        return {underpaid:true,intent}; }
+      // credit + lock atomically, only from AWAITING_DEPOSIT
+      if(order.status!==OrderStatus.AWAITING_DEPOSIT) throw new ValidationError('Order not awaiting deposit (status '+order.status+')');
+      // Lock the deposit intent row to serialise concurrent credits for the same order
+      await tx.$executeRaw`SELECT id FROM "DepositIntent" WHERE id = ${intent.id} FOR UPDATE`;
+      const locked=await walletService.providerRef.lockToEscrow({orderId:args.orderId,network:args.network,asset:args.asset,amount:args.receivedAmount,fromAddress:args.toAddress,depositTxHash:args.txHash});
+      try {
+        await ledger(tx,{orderId:args.orderId,userId:order.sellerId,type:LedgerEntryType.DEPOSIT_CREDIT,account:'user:'+order.sellerId+':available',counter:'deposit:'+args.txHash,amount:args.receivedAmount,asset:args.asset,network:args.network,txRef:args.txHash,idem:'deposit:'+args.network+':'+args.txHash,balanceAfter:args.receivedAmount,memo:'verified deposit credit (received amount)'});
+      } catch (e: any) {
+        if (e?.code === 'P2002') return { duplicate: true, intent };
+        throw e;
+      }
+      await ledger(tx,{orderId:args.orderId,userId:order.sellerId,type:LedgerEntryType.ESCROW_LOCK,account:'escrow:'+args.orderId,counter:'user:'+order.sellerId+':available',amount:args.receivedAmount,asset:args.asset,network:args.network,txRef:locked.escrowTxHash,idem:'lock:'+args.orderId+':'+args.txHash,balanceAfter:args.receivedAmount,memo:'crypto locked in escrow'});
+      // No deposit-time fee ledger entry: the platform fee (1%, max 2%) is charged
+      // exactly once at release and broadcast to the platform fee wallet (see
+      // broadcastReleaseOrRollback). intent.feeAmount below records it informationally.
+      await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.CREDITED,receivedAmount:new Prisma.Decimal(args.receivedAmount),txHash:args.txHash,confirmations:args.confirmations,requiredConfirmations:required,explorerUrl:explorer,creditedAt:new Date(),feeAmount:new Prisma.Decimal(fee)}});
+      await bump(tx,args.orderId,OrderStatus.AWAITING_DEPOSIT,{status:OrderStatus.CRYPTO_LOCKED,lockedAmount:new Prisma.Decimal(args.receivedAmount),lockedTxHash:locked.escrowTxHash,fiatExpiresAt:new Date(Date.now()+env.FIAT_EXPIRY_MINUTES*60000)});
+      await auditLog(tx, { actorId: order.sellerId, action: 'ESCROW_LOCK', entityType: 'Order', entityId: args.orderId, userId: order.sellerId, orderId: args.orderId, amount: args.receivedAmount, asset: args.asset, network: args.network, details: { txHash: args.txHash, expected } });
+      return {credited:true,intent};
+    });
+  }
+  async handleReorg(orderId:string, txHash:string) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    return prisma.$transaction(async tx=>{
+      const intent=await tx.depositIntent.findFirst({where:{orderId,txHash}}); if(!intent) throw new NotFoundError('Deposit not found');
+      if(intent.status===DepositStatus.REORGED) return {alreadyReorged:true};
+      const amt=intent.receivedAmount?.toString()??'0';
+      // The original lock pair (DEPOSIT_CREDIT +amt, then ESCROW_LOCK -amt on
+      // user available) already nets the seller's available balance to 0 for
+      // this deposit, and the deposit has now vanished on-chain -- so
+      // available must stay 0. (Was a REVERSAL subtracting again, driving the
+      // seller to -amt.) Zero only the escrow:<order> side of the lock entry
+      // with a credit-type entry that touches no user available account.
+      await ledger(tx,{orderId,userId:intent.userId,type:LedgerEntryType.ESCROW_REFUND,account:'escrow:'+orderId,counter:'reorg:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg:'+orderId+':'+txHash,memo:'reorg reversal: deposit gone, escrow lock zeroed (seller available unchanged at 0)'});
+      await tx.depositIntent.update({where:{id:intent.id},data:{status:DepositStatus.REORGED,failureReason:'reorged out'}});
+      if(order.status===OrderStatus.CRYPTO_LOCKED||order.status===OrderStatus.FIAT_SENT) await tx.order.update({where:{id:orderId},data:{reorgFlag:true,status:OrderStatus.AWAITING_DEPOSIT,lockedAmount:null,lockedTxHash:null}});
+      else await tx.order.update({where:{id:orderId},data:{reorgFlag:true}});
+      return {reorged:true};
+    });
+  }
+  async markFiatSent(orderId:string, actor:Actor, input:FiatSentInput) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    if(actor.id!==order.buyerId) throw new ForbiddenError('Buyer marks fiat sent after crypto locked');
+    if(order.status!==OrderStatus.CRYPTO_LOCKED) throw new ValidationError('Fiat can only be marked sent when CRYPTO_LOCKED (crypto locked, buyer now send the fiat)');
+    return prisma.$transaction(async tx=>{ await bump(tx,orderId,order.status,{status:OrderStatus.FIAT_SENT,fiatSentAmount:new Prisma.Decimal(input.amount.toString()),fiatReference:input.reference,fiatProofHash:input.proofHash,fiatSentAt:new Date(),autoReleaseAt:env.AUTO_RELEASE_DEFAULT?new Date(Date.now()+env.FIAT_EXPIRY_MINUTES*60000):null}); return tx.order.findUniqueOrThrow({where:{id:orderId}}); });
+  }
+  /** Idempotency keys for the next release claim attempt (retry suffix after a rolled-back claim). */
+  private async nextReleaseIdem(tx: Prisma.TransactionClient, orderId: string) {
+    const reversals = await tx.escrowLedgerEntry.count({ where: { orderId, idempotencyKey: { startsWith: 'release-reversal:' } } });
+    return reversals === 0
+      ? { idem: 'release:' + orderId, feeIdem: 'release-fee:' + orderId }
+      : { idem: `release:${orderId}:retry${reversals}`, feeIdem: `release-fee:${orderId}:retry${reversals}` };
+  }
+
+  /**
+   * Roll back a release ledger claim after a broadcast failure that definitively did not
+   * land on-chain (discovery checked first by caller): reverses buyer credit + fee and
+   * restores the order to its pre-release status so the job/user can safely retry.
+   * Ledger rows are never deleted; reversals are themselves idempotent per attempt.
+   */
+  private async rollbackReleaseClaim(args: { orderId: string; from: OrderStatus; to: OrderStatus; buyerId: string; sellerId: string; asset: AssetCode; network: Network; payoutAmt: string; feeStr: string; reason: string; disputeId?: string }): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      const reversals = await tx.escrowLedgerEntry.count({ where: { orderId: args.orderId, idempotencyKey: { startsWith: 'release-reversal:' } } });
+      await ledger(tx, { orderId: args.orderId, userId: args.buyerId, type: LedgerEntryType.REVERSAL, account: 'user:' + args.buyerId + ':available', counter: 'escrow:' + args.orderId, amount: args.payoutAmt, asset: args.asset, network: args.network, txRef: 'release_reversal_' + args.orderId, idem: `release-reversal:${args.orderId}:${reversals}`, memo: 'release claim rollback after broadcast failure: ' + args.reason.slice(0, 200) });
+      if (parseDecimalToBigInt(args.feeStr) > 0n) await ledger(tx, { orderId: args.orderId, type: LedgerEntryType.ESCROW_REFUND, account: 'fees:escrow', counter: 'escrow:' + args.orderId, amount: args.feeStr, asset: args.asset, network: args.network, txRef: 'release_fee_reversal_' + args.orderId, idem: `release-fee-reversal:${args.orderId}:${reversals}`, memo: 'fee claim rollback after broadcast failure' });
+      if (args.disputeId) await tx.dispute.update({ where: { id: args.disputeId }, data: { status: 'OPEN', resolution: null, resolvedById: null, resolvedAt: null } });
+      await bump(tx, args.orderId, args.from, { status: args.to, releasedAt: null, releasedTxHash: null });
+      await auditLog(tx, { actorId: args.sellerId, action: 'RELEASE_FAILED_ROLLBACK', entityType: 'Order', entityId: args.orderId, userId: args.buyerId, orderId: args.orderId, amount: args.payoutAmt, asset: args.asset, network: args.network, details: { reason: args.reason.slice(0, 300), restoredTo: args.to } });
+    });
+  }
+
+  /**
+   * Broadcast a claimed release. On failure: first try to discover the tx on-chain
+   * (it may have landed despite a timeout); only if not found, roll the claim back
+   * and throw a clear ValidationError. Re-broadcasts use the same signer correlationId
+   * (`order_release_<orderId>`), so the signer itself is idempotent per order.
+   */
+  private async broadcastReleaseOrRollback(args: { orderId: string; sellerId: string; buyerId: string; network: Network; asset: AssetCode; payoutAmt: string; feeStr: string; toAddress: string; from: OrderStatus; to: OrderStatus; disputeId?: string }): Promise<string> {
+    let payoutTxHash: string;
+    try {
+      const r = await walletService.providerRef.releaseEscrow({ orderId: args.orderId, sellerId: args.sellerId, network: args.network, asset: args.asset, amount: args.payoutAmt, toAddress: args.toAddress });
+      payoutTxHash = r.releaseTxHash;
+    } catch (e: any) {
+      const reason = e instanceof Error ? e.message : String(e);
+      const discovered = await walletService.discoverOutgoingTx({ userId: args.sellerId, network: args.network, asset: args.asset, amount: args.payoutAmt, toAddress: args.toAddress, after: new Date(Date.now() - 10 * 60 * 1000) }).catch(() => null);
+      if (!discovered) {
+        await this.rollbackReleaseClaim({ orderId: args.orderId, from: args.from, to: args.to, buyerId: args.buyerId, sellerId: args.sellerId, asset: args.asset, network: args.network, payoutAmt: args.payoutAmt, feeStr: args.feeStr, reason, disputeId: args.disputeId }).catch(() => undefined);
+        throw new ValidationError('Release broadcast failed; ledger claim rolled back and order restored to ' + args.to + ' for safe retry: ' + reason.slice(0, 300));
+      }
+      payoutTxHash = discovered;
+    }
+    // Platform profit: broadcast the fee (1%, max 2%) from the seller wallet to the
+    // hardcoded platform fee wallet. Runs AFTER the payout lands, with its own signer
+    // correlationId (order_fee_<orderId>) so retries never double-pay the fee. If this
+    // fails, the payout is already final: do NOT roll back — throw leaving the order
+    // RELEASED so reconciliation retries the (idempotent) fee send.
+    if (parseDecimalToBigInt(args.feeStr) > 0n) {
+      const feeWallet = requirePlatformFeeWallet(args.network, args.asset);
+      try {
+        await walletService.providerRef.send({
+          fromUserId: args.sellerId, network: args.network, asset: args.asset, amount: args.feeStr, toAddress: feeWallet,
+          correlationId: 'order_fee_' + args.orderId,
+        });
+      } catch (e: any) {
+        const reason = e instanceof Error ? e.message : String(e);
+        await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'PLATFORM_FEE_BROADCAST_FAILED', entityType: 'Order', entityId: args.orderId, userId: args.buyerId, orderId: args.orderId, amount: args.feeStr, asset: args.asset, network: args.network, details: { payoutTxHash, reason: reason.slice(0, 300) } }).catch(() => undefined);
+        throw new Error('Payout landed (' + payoutTxHash + ') but platform fee broadcast failed; reconciliation will retry the fee send: ' + reason.slice(0, 200));
+      }
+      await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'PLATFORM_FEE_PAID', entityType: 'Order', entityId: args.orderId, userId: args.buyerId, orderId: args.orderId, amount: args.feeStr, asset: args.asset, network: args.network, details: { payoutTxHash, feeWallet } }).catch(() => undefined);
+    }
+    return payoutTxHash;
+  }
+
+  async confirmFiatReceived(orderId:string, actor:Actor, input:ConfirmFiatInput) {
+    walletService.assertEscrowAvailable();
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    if(actor.id!==order.sellerId) throw new ForbiddenError('Seller (crypto sender) confirms fiat receipt and releases escrow');
+    if(order.status!==OrderStatus.FIAT_SENT) throw new ValidationError('Release only from FIAT_SENT');
+    if (!order.escrowNetwork || !isValidAddressForNetwork(order.escrowNetwork, input.payoutAddress)) throw new ValidationError('Invalid payout address for escrow network');
+    const isEvmNetwork = order.escrowNetwork === Network.ETHEREUM || order.escrowNetwork === Network.BSC || order.escrowNetwork === Network.SEPOLIA;
+    const payoutAddress = isEvmNetwork ? normalizeEvmAddress(input.payoutAddress) : input.payoutAddress;
+    const expectedPayout = order.buyerPayoutAddress && isEvmNetwork ? normalizeEvmAddress(order.buyerPayoutAddress) : order.buyerPayoutAddress;
+    if (payoutAddress !== expectedPayout) throw new ValidationError('Payout address must match buyer preregistered address');
+    const prereg=await prisma.payoutAddress.findFirst({where:{userId:order.buyerId,network:order.escrowNetwork,asset:order.escrowAsset as AssetCode,address:payoutAddress}}); if(!prereg) throw new ValidationError('Buyer payout address not preregistered/confirmed');
+    const grossAmt=(order.lockedAmount??order.expectedCryptoAmount)!.toString();
+    const feeStr=feeAmount(grossAmt, env.ESCROW_FEE_BPS);
+    const payoutAmt=bigintToDecimalString(parseDecimalToBigInt(grossAmt)-parseDecimalToBigInt(feeStr));
+    if(parseDecimalToBigInt(payoutAmt)<=0n) throw new ValidationError('Net payout after platform fee must be positive');
+    if(parseDecimalToBigInt(feeStr)>0n) requirePlatformFeeWallet(order.escrowNetwork!, order.escrowAsset!);
+    // Claim-before-broadcast + seller TOTP step-up (Part 7, behind TOTP_STEP_UP_ON_RELEASE).
+    // TOTP is consumed inside this tx: if the claim rolls back (duplicate/conflict), the code is not burned.
+    try {
+      await prisma.$transaction(async (tx) => {
+        const totp = await this.assertStepUpTx(tx, actor.id, input.totpCode, env.TOTP_STEP_UP_ON_RELEASE, 'Seller TOTP step-up is required to confirm fiat receipt and release escrow');
+        const idem = await this.nextReleaseIdem(tx, orderId);
+        await ledger(tx, { orderId, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE, account: 'user:' + order.buyerId + ':available', counter: 'escrow:' + orderId, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'release_claim_' + orderId, idem: idem.idem, memo: 'escrow release net of platform fee (claim before broadcast)' });
+        if(parseDecimalToBigInt(feeStr)>0n) await ledger(tx, { orderId, type: LedgerEntryType.FEE, account: 'fees:escrow', counter: 'escrow:' + orderId, amount: feeStr, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'release_fee_' + orderId, idem: idem.feeIdem, memo: 'platform fee deducted at release' });
+        await this.consumeStepUpTx(tx, actor.id, totp);
+        await auditLog(tx, { actorId: actor.id, actorRole: actor.role, action: 'RELEASE_CLAIMED', entityType: 'Order', entityId: orderId, userId: order.buyerId, orderId, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, details: { idem: idem.idem } });
+        await bump(tx, orderId, order.status, { status: OrderStatus.RELEASED, releasedAt: new Date() });
+      });
+    } catch (e: any) {
+      if (e?.code === 'P2002') throw new ConflictError('Escrow release already claimed for this order');
+      throw e;
+    }
+    const releaseTxHash = await this.broadcastReleaseOrRollback({ orderId, sellerId: order.sellerId, buyerId: order.buyerId, network: order.escrowNetwork!, asset: order.escrowAsset!, payoutAmt, feeStr, toAddress: payoutAddress, from: OrderStatus.RELEASED, to: OrderStatus.FIAT_SENT });
+    const release = { releaseTxHash };
+    return prisma.$transaction(async tx=>{
+
+      // release already claimed (idem 'release:'+orderId) pre-broadcast; record actual tx hash only
+      await tx.order.update({where:{id:orderId},data:{releasedTxHash:release.releaseTxHash}});
+      await tx.listing.updateMany({where:{id:order.listingId,status:'ACTIVE'},data:{status:'SOLD',soldAt:new Date()}});
+      await redactPaymentDetails(tx,orderId);
+      await tx.order.update({where:{id:orderId},data:{status:OrderStatus.COMPLETED,completedAt:new Date()}});
+      return tx.order.findUniqueOrThrow({where:{id:orderId}});
+    });
+  }
+  async openDispute(orderId:string, actor:Actor, input:DisputeInput) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role||role==='staff') throw new ForbiddenError('Order party required');
+    if([OrderStatus.COMPLETED,OrderStatus.CANCELLED,OrderStatus.RELEASED,OrderStatus.EXPIRED].includes(order.status as never)) throw new ValidationError('Cannot dispute terminal/completed order');
+    const existing=await prisma.dispute.findFirst({where:{orderId,status:'OPEN'}}); if(existing) throw new ConflictError('Dispute already open');
+    return prisma.$transaction(async tx=>{
+      const prev=order.status;
+      const disc=await tx.escrowDiscussion.findUnique({where:{orderId}});
+      const meta = await discussionStore.snapshotMeta(orderId) ?? (disc?{discussionId:disc.id,participants:[order.buyerId,order.sellerId],messageCount:0,createdAt:disc.createdAt.toISOString()}:null);
+      const d=await tx.dispute.create({data:{orderId,openedById:actor.id,reason:input.reason,details:input.details,discussionMeta:(meta??undefined) as never}});
+      if(disc) await tx.escrowDiscussion.update({where:{orderId},data:{breakGlassUntil:new Date(Date.now()+24*3600000)}});
+      await bump(tx,orderId,prev,{status:OrderStatus.DISPUTED});
+      (d as unknown as {prevStatus?:OrderStatus}).prevStatus=prev;
+      return d;
+    });
+  }
+  async resolveDispute(disputeId:string, actor:Actor, input:ResolveDisputeInput) {
+    if(!isStaff(actor)) throw new ForbiddenError('Staff only');
+    const d=await prisma.dispute.findUnique({where:{id:disputeId}}); if(!d) throw new NotFoundError('Dispute not found');
+    if(d.status!=='OPEN') throw new ValidationError('Dispute already closed');
+    const order = await prisma.order.findUnique({ where: { id: d.orderId } });
+    if (!order) throw new NotFoundError('Order not found');
+    if (order.status !== OrderStatus.DISPUTED) throw new ValidationError('Order is not in DISPUTED status');
+
+    // Outcome is explicit and mandatory: there is no silent CANCEL, because
+    // closing a dispute without moving the locked crypto strands it (ledger
+    // says locked, staff sees closed). Staff must choose where funds go.
+    const outcome = input.outcome;
+    // RELEASE_TO_BUYER: same path as seller confirmFiatReceived (payout buyer).
+    // REFUND_TO_SELLER: crypto stays on seller deposit address; unlock ledger only (no send).
+
+    if (outcome === 'RELEASE_TO_BUYER') {
+      if (!order.buyerPayoutAddress || !order.escrowNetwork || !order.escrowAsset) {
+        throw new ValidationError('Cannot release: missing buyer payout address or escrow terms');
+      }
+      walletService.assertEscrowAvailable();
+      const payoutAddress = order.buyerPayoutAddress;
+      const grossAmt = (order.lockedAmount ?? order.expectedCryptoAmount)!.toString();
+      const feeStr = feeAmount(grossAmt, env.ESCROW_FEE_BPS);
+      const payoutAmt = bigintToDecimalString(parseDecimalToBigInt(grossAmt) - parseDecimalToBigInt(feeStr));
+      if (parseDecimalToBigInt(payoutAmt) <= 0n) throw new ValidationError('Net payout after platform fee must be positive');
+      if (parseDecimalToBigInt(feeStr) > 0n) requirePlatformFeeWallet(order.escrowNetwork as Network, order.escrowAsset as AssetCode);
+
+      await prisma.$transaction(async (tx) => {
+        // Staff step-up: required when the staff account has TOTP enabled (Part 7).
+        const totp = await this.assertStepUpTx(tx, actor.id, input.totpCode, false, 'Staff TOTP step-up is required for dispute release');
+        const idem = await this.nextReleaseIdem(tx, order.id);
+        await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
+        await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
+        await ledger(tx, { orderId: order.id, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE, account: 'user:' + order.buyerId + ':available', counter: 'escrow:' + order.id, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_release_claim_' + order.id, idem: idem.idem, memo: 'dispute resolution release to buyer' });
+        if (parseDecimalToBigInt(feeStr) > 0n) {
+          await ledger(tx, { orderId: order.id, type: LedgerEntryType.FEE, account: 'fees:escrow', counter: 'escrow:' + order.id, amount: feeStr, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_release_fee_' + order.id, idem: idem.feeIdem, memo: 'platform fee at dispute release' });
+        }
+        await this.consumeStepUpTx(tx, actor.id, totp);
+        await auditLog(tx, { actorId: actor.id, actorRole: actor.role, action: 'DISPUTE_RELEASE_CLAIMED', entityType: 'Dispute', entityId: disputeId, userId: order.buyerId, orderId: order.id, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, details: { idem: idem.idem } });
+        await bump(tx, order.id, OrderStatus.DISPUTED, { status: OrderStatus.RELEASED, releasedAt: new Date() });
+      });
+      const releaseTxHash = await this.broadcastReleaseOrRollback({ orderId: order.id, sellerId: order.sellerId, buyerId: order.buyerId, network: order.escrowNetwork as Network, asset: order.escrowAsset as AssetCode, payoutAmt, feeStr, toAddress: payoutAddress, from: OrderStatus.RELEASED, to: OrderStatus.DISPUTED, disputeId });
+      const release = { releaseTxHash };
+      return prisma.$transaction(async (tx) => {
+        await tx.order.update({ where: { id: order.id }, data: { releasedTxHash: release.releaseTxHash, status: OrderStatus.COMPLETED, completedAt: new Date() } });
+        await tx.listing.updateMany({ where: { id: order.listingId, status: 'ACTIVE' }, data: { status: 'SOLD', soldAt: new Date() } });
+        await redactPaymentDetails(tx, order.id);
+        return tx.dispute.findUniqueOrThrow({ where: { id: disputeId } });
+      });
+    }
+
+    if (outcome === 'REFUND_TO_SELLER') {
+      // Funds remain at seller deposit address (custodial). Close ledger lock; no broadcast needed.
+      return prisma.$transaction(async (tx) => {
+        await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
+        await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
+        const locked = (order.lockedAmount ?? order.expectedCryptoAmount)?.toString();
+        if (locked && order.escrowAsset && order.escrowNetwork) {
+          // ESCROW_REFUND is a credit-type entry (see ledger.ts): refunding the
+          // seller must ADD back the locked amount. (Was REVERSAL, which
+          // subtracts and drove the seller balance to -locked.)
+          await ledger(tx, { orderId: order.id, userId: order.sellerId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + order.sellerId + ':available', counter: 'escrow:' + order.id, amount: locked, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_refund_' + order.id, idem: 'dispute-refund:' + order.id, memo: 'dispute resolution refund to seller (custodial unlock)' });
+        }
+        await bump(tx, order.id, OrderStatus.DISPUTED, { status: OrderStatus.CANCELLED });
+        await redactPaymentDetails(tx, order.id);
+        return tx.dispute.findUniqueOrThrow({ where: { id: disputeId } });
+      });
+    }
+
+    throw new ValidationError('Unsupported dispute outcome: ' + String(outcome));
+  }
+  /**
+   * Cancel an unfinished order. If crypto is locked (CRYPTO_LOCKED/FIAT_SENT), the locked
+   * amount is returned to the seller: the funds never left the seller's custodial deposit
+   * address, so this is a ledger unlock (ESCROW_REFUND credit to seller available,
+   * idem cancel-refund:<orderId>) — no broadcast and no platform fee. Orders in DISPUTED
+   * must be resolved through the dispute flow (staff decides the outcome).
+   */
+  async cancelOrder(orderId:string, actor:Actor) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role||role==='staff') throw new ForbiddenError('Order party required to cancel');
+    if([OrderStatus.COMPLETED,OrderStatus.CANCELLED,OrderStatus.RELEASED,OrderStatus.EXPIRED].includes(order.status as never)) throw new ValidationError('Terminal order');
+    if(order.status===OrderStatus.DISPUTED) throw new ValidationError('Order is in dispute; staff resolution decides the outcome');
+    const lockedAmt = (order.status===OrderStatus.CRYPTO_LOCKED||order.status===OrderStatus.FIAT_SENT) ? (order.lockedAmount??order.expectedCryptoAmount)?.toString() : undefined;
+    return prisma.$transaction(async tx=>{
+      if(lockedAmt && order.escrowAsset && order.escrowNetwork && parseDecimalToBigInt(lockedAmt)>0n){
+        await ledger(tx,{orderId,userId:order.sellerId,type:LedgerEntryType.ESCROW_REFUND,account:'user:'+order.sellerId+':available',counter:'escrow:'+orderId,amount:lockedAmt,asset:order.escrowAsset as AssetCode,network:order.escrowNetwork as Network,txRef:'cancel_refund_'+orderId,idem:'cancel-refund:'+orderId,memo:'order cancelled before completion: locked crypto returned to seller'});
+        await auditLog(tx,{actorId:actor.id,actorRole:actor.role,action:'ORDER_CANCELLED_REFUND',entityType:'Order',entityId:orderId,userId:order.sellerId,orderId,amount:lockedAmt,asset:order.escrowAsset as AssetCode,network:order.escrowNetwork as Network,details:{fromStatus:order.status}});
+      }
+      await bump(tx,orderId,order.status,{status:OrderStatus.CANCELLED,lockedAmount:null,lockedTxHash:null});
+      await redactPaymentDetails(tx,orderId);
+      return tx.order.findUniqueOrThrow({where:{id:orderId}});
+    });
+  }
+  async expireOrder(orderId:string) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) return null;
+    const now=new Date(); const shouldExpire=(order.status===OrderStatus.AWAITING_DEPOSIT&&order.depositExpiresAt&&order.depositExpiresAt<now)||(order.status===OrderStatus.AWAITING_PAYMENT_DETAILS&&order.depositExpiresAt&&order.depositExpiresAt<now);
+    if(!shouldExpire) return order;
+    return prisma.$transaction(async tx=>{ await bump(tx,orderId,order.status,{status:OrderStatus.EXPIRED}); await tx.depositIntent.updateMany({where:{orderId,status:DepositStatus.PENDING},data:{status:DepositStatus.EXPIRED}}); await redactPaymentDetails(tx,orderId); return tx.order.findUniqueOrThrow({where:{id:orderId}}); });
+  }
+  /**
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role) throw new ForbiddenError('Access denied');
+    const {skip,take}=getPagination(page,limit);
+    const [data,total]=await Promise.all([prisma.escrowLedgerEntry.findMany({where:{orderId},skip,take,orderBy:{createdAt:'asc'}}),prisma.escrowLedgerEntry.count({where:{orderId}})]);
+    return buildPaginatedResponse(data,total,page,limit);
+  }
+  async adminEscrowOverview(page:number,limit:number) {
+    const {skip,take}=getPagination(page,limit);
+    const [orders,total]=await Promise.all([prisma.order.findMany({where:{status:{in:[OrderStatus.AWAITING_DEPOSIT,OrderStatus.CRYPTO_LOCKED,OrderStatus.FIAT_SENT,OrderStatus.DISPUTED]}},skip,take,orderBy:{createdAt:'desc'},select:{id:true,status:true,escrowNetwork:true,escrowAsset:true,expectedCryptoAmount:true,lockedAmount:true,reorgFlag:true,createdAt:true}}),prisma.order.count({where:{status:{in:[OrderStatus.AWAITING_DEPOSIT,OrderStatus.CRYPTO_LOCKED,OrderStatus.FIAT_SENT,OrderStatus.DISPUTED]}}})]);
+    return buildPaginatedResponse(orders,total,page,limit);
+  }
+/** System auto-release when autoReleaseAt has passed and order is still FIAT_SENT. */
+  async autoReleaseOrder(orderId: string) {
+    walletService.assertEscrowAvailable();
+    const order = await prisma.order.findUnique({ where: { id: orderId } });
+    if (!order) return null;
+    if (order.status !== OrderStatus.FIAT_SENT) return { skipped: true, reason: 'not FIAT_SENT' };
+    if (!order.autoReleaseAt || order.autoReleaseAt > new Date()) return { skipped: true, reason: 'timer not reached' };
+    if (!order.buyerPayoutAddress) throw new ValidationError('No buyer payout address for auto-release');
+    const grossAmt = (order.lockedAmount ?? order.expectedCryptoAmount)!.toString();
+    const feeStr = feeAmount(grossAmt, env.ESCROW_FEE_BPS);
+    const payoutAmt = bigintToDecimalString(parseDecimalToBigInt(grossAmt) - parseDecimalToBigInt(feeStr));
+    if (parseDecimalToBigInt(payoutAmt) <= 0n) throw new ValidationError('Net payout after fee must be positive');
+    if (parseDecimalToBigInt(feeStr) > 0n) requirePlatformFeeWallet(order.escrowNetwork!, order.escrowAsset!);
+    // Claim release via ledger idempotency first (system actor: no TOTP step-up;
+    // a previously rolled-back claim is re-claimed under a retry idempotency key).
+    // Concurrent workers: bump FIAT_SENT->RELEASED + unique ledger key guarantee one claim.
+    try {
+      await prisma.$transaction(async (tx) => {
+        const idem = await this.nextReleaseIdem(tx, orderId);
+        await ledger(tx, {
+          orderId, userId: order.buyerId, type: LedgerEntryType.ESCROW_RELEASE,
+          account: 'user:' + order.buyerId + ':available', counter: 'escrow:' + orderId,
+          amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network,
+          txRef: 'auto_release_claim_' + orderId, idem: idem.idem,
+          memo: 'auto-release net of platform fee (claim before broadcast)',
+        });
+        if (parseDecimalToBigInt(feeStr) > 0n) {
+          await ledger(tx, {
+            orderId, type: LedgerEntryType.FEE, account: 'fees:escrow', counter: 'escrow:' + orderId,
+            amount: feeStr, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network,
+            txRef: 'auto_release_fee_' + orderId, idem: idem.feeIdem, memo: 'platform fee at auto-release',
+          });
+        }
+        await auditLog(tx, { actorId: 'system', actorRole: 'SYSTEM', action: 'AUTO_RELEASE_ESCROW', entityType: 'Order', entityId: orderId, userId: order.buyerId, orderId, amount: payoutAmt, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, details: { idem: idem.idem } });
+        await bump(tx, orderId, OrderStatus.FIAT_SENT, { status: OrderStatus.RELEASED, releasedAt: new Date() });
+      });
+    } catch (e: any) {
+      if (e?.code === 'P2002') return { duplicate: true, reason: 'already released' };
+      throw e;
+    }
+    // Broadcast failure after claim: discover-or-rollback inside (order restored to FIAT_SENT,
+    // job retries later with backoff via BackgroundJob or the reconcile sweep).
+    const releaseTxHash = await this.broadcastReleaseOrRollback({
+      orderId, sellerId: order.sellerId, buyerId: order.buyerId, network: order.escrowNetwork!, asset: order.escrowAsset!,
+      payoutAmt, feeStr, toAddress: order.buyerPayoutAddress, from: OrderStatus.RELEASED, to: OrderStatus.FIAT_SENT,
+    });
+    return prisma.$transaction(async (tx) => {
+      await tx.order.update({ where: { id: orderId }, data: { releasedTxHash: releaseTxHash, status: OrderStatus.COMPLETED, completedAt: new Date() } });
+      await tx.listing.updateMany({ where: { id: order.listingId, status: 'ACTIVE' }, data: { status: 'SOLD', soldAt: new Date() } });
+      await redactPaymentDetails(tx, orderId);
+      return tx.order.findUniqueOrThrow({ where: { id: orderId } });
+    });
+  }
+
+  /**
+   * Ledger entries for one order, oldest first, paginated. Party/staff only
+   * (enforced via partyRole). This is the user-visible audit trail for escrow:
+   * deposit credit, lock, release, fee, refund and reversal entries.
+   */
+  async ledgerForOrder(orderId:string, actor:Actor, page:number, limit:number) {
+    const order=await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
+    const role=partyRole(order,actor); if(!role) throw new ForbiddenError('Access denied');
+    const {skip,take}=getPagination(page,limit);
+    const [data,total]=await Promise.all([prisma.escrowLedgerEntry.findMany({where:{orderId},skip,take,orderBy:{createdAt:'asc'}}),prisma.escrowLedgerEntry.count({where:{orderId}})]);
+    return buildPaginatedResponse(data,total,page,limit);
+  }
+
+  /** Staff overview: orders currently holding escrow (awaiting deposit/locked/fiat-sent/disputed). */
+  async adminEscrowOverview(page:number, limit:number) {
+    const {skip,take}=getPagination(page,limit);
+    const [orders,total]=await Promise.all([prisma.order.findMany({where:{status:{in:[OrderStatus.AWAITING_DEPOSIT,OrderStatus.CRYPTO_LOCKED,OrderStatus.FIAT_SENT,OrderStatus.DISPUTED]}},skip,take,orderBy:{createdAt:'desc'},select:{id:true,status:true,escrowNetwork:true,escrowAsset:true,expectedCryptoAmount:true,lockedAmount:true,reorgFlag:true,createdAt:true}}),prisma.order.count({where:{status:{in:[OrderStatus.AWAITING_DEPOSIT,OrderStatus.CRYPTO_LOCKED,OrderStatus.FIAT_SENT,OrderStatus.DISPUTED]}}})]);
+    return buildPaginatedResponse(orders,total,page,limit);
+  }
+
+  /**
+   * Reconciliation (worker, every RECONCILE_INTERVAL_SEC):
+   * 1) Overdue auto-releases (FIAT_SENT + autoReleaseAt passed).
+   * 2) Stranded release claims (RELEASED without txHash, e.g. crash between claim and
+   *    broadcast): retry the signer-idempotent broadcast; on definitive failure roll back.
+   * 3) Stuck BROADCAST withdrawals without txHash: discover on-chain first; if not found
+   *    mark FAILED and reverse the ledger debit exactly once. Never re-broadcasts blindly.
+   * 4) Stale CONFIRMING deposit intents -> FAILED (no credit was given).
+   */
+  async reconcileStuck() {
+    const results = { autoReleased: 0, stuckWithdrawals: 0, failedMarked: 0, staleIntents: 0, strandedReleases: 0 };
+    const stuckCutoff = new Date(Date.now() - env.RECONCILE_STUCK_MINUTES * 60 * 1000);
+    // 1) Auto-release candidates
+    const due = await prisma.order.findMany({
+      where: { status: OrderStatus.FIAT_SENT, autoReleaseAt: { lte: new Date() } },
+      take: 50, orderBy: { autoReleaseAt: 'asc' },
+    });
+    for (const o of due) {
+      try { await this.autoReleaseOrder(o.id); results.autoReleased++; } catch { /* logged by caller */ }
+    }
+    // 2) Stranded release claims: claimed (RELEASED) but no txHash recorded.
+    const stranded = await prisma.order.findMany({
+      where: { status: OrderStatus.RELEASED, releasedTxHash: null, releasedAt: { lt: stuckCutoff } },
+      take: 50, orderBy: { releasedAt: 'asc' },
+    });
+    for (const o of stranded) {
+      results.strandedReleases++;
+      try {
+        if (!o.escrowNetwork || !o.escrowAsset || !o.buyerPayoutAddress) continue;
+        const grossAmt = (o.lockedAmount ?? o.expectedCryptoAmount)!.toString();
+        const feeStr = feeAmount(grossAmt, env.ESCROW_FEE_BPS);
+        const payoutAmt = bigintToDecimalString(parseDecimalToBigInt(grossAmt) - parseDecimalToBigInt(feeStr));
+        const dispute = await prisma.dispute.findFirst({ where: { orderId: o.id, status: { in: ['RESOLVED', 'REJECTED'] } }, orderBy: { resolvedAt: 'desc' } });
+        const releaseTxHash = await this.broadcastReleaseOrRollback({
+          orderId: o.id, sellerId: o.sellerId, buyerId: o.buyerId, network: o.escrowNetwork, asset: o.escrowAsset,
+          payoutAmt, feeStr, toAddress: o.buyerPayoutAddress, from: OrderStatus.RELEASED, to: OrderStatus.FIAT_SENT,
+          disputeId: dispute?.id,
+        });
+        await prisma.$transaction(async (tx) => {
+          await tx.order.update({ where: { id: o.id }, data: { releasedTxHash: releaseTxHash, status: OrderStatus.COMPLETED, completedAt: new Date() } });
+          await tx.listing.updateMany({ where: { id: o.listingId, status: 'ACTIVE' }, data: { status: 'SOLD', soldAt: new Date() } });
+          await redactPaymentDetails(tx, o.id);
+        });
+      } catch { /* rollback already applied by broadcastReleaseOrRollback; next sweep retries */ }
+    }
+    // 3) Stuck broadcasts with no txHash past the stuck window.
+    const stuck = await prisma.withdrawal.findMany({
+      where: { status: 'BROADCAST', txHash: null, updatedAt: { lt: stuckCutoff } },
+      take: 50,
+    });
+    for (const w of stuck) {
+      results.stuckWithdrawals++;
+      const discovered = await walletService.discoverOutgoingTx({
+        userId: w.userId, network: w.network, asset: w.asset, amount: w.amount.toString(), toAddress: w.toAddress,
+        after: w.broadcastClaimedAt ?? w.createdAt,
+      }).catch(() => null);
+      if (discovered) {
+        await prisma.withdrawal.update({ where: { id: w.id }, data: { status: 'CONFIRMED', txHash: discovered } });
+        continue;
+      }
+      // Not on-chain: FAILED + reverse the debit exactly once (credit-type reversal).
+      await prisma.$transaction(async (tx) => {
+        const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdrawal-reversal:' + w.id } });
+        if (!already) {
+          await ledger(tx, { userId: w.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + w.userId + ':available', counter: 'withdrawal:' + w.id, amount: w.amount.toString(), asset: w.asset, network: w.network, txRef: w.id, idem: 'withdrawal-reversal:' + w.id, memo: 'reconciliation reversal of stuck withdrawal debit' });
+          const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
+          if (acct) {
+            const restored = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(w.amount.toString());
+            await tx.walletAccount.update({ where: { id: acct.id }, data: { dailyWithdrawn: new Prisma.Decimal(restored > 0n ? bigintToDecimalString(restored) : '0') } });
+          }
+        }
+        await tx.withdrawal.update({ where: { id: w.id }, data: { status: 'FAILED', failureReason: 'reconciliation: stuck BROADCAST without txHash after timeout; debit reversed' } });
+        await auditLog(tx, { actorId: 'system', actorRole: 'SYSTEM', action: 'WITHDRAWAL_RECONCILE_FAILED', entityType: 'Withdrawal', entityId: w.id, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { reversed: !already } });
+      });
+      results.failedMarked++;
+    }
+    // 4) Stale CONFIRMING intents: no credit was given, just terminal-state them.
+    const staleIntents = await prisma.depositIntent.findMany({
+      where: { status: DepositStatus.CONFIRMING, updatedAt: { lt: stuckCutoff } },
+      take: 50, orderBy: { updatedAt: 'asc' },
+    });
+    for (const i of staleIntents) {
+      await prisma.depositIntent.update({ where: { id: i.id }, data: { status: DepositStatus.FAILED, failureReason: 'reconciliation: stale CONFIRMING intent timed out' } });
+      results.staleIntents++;
+    }
+    return results;
+  }
+}
+

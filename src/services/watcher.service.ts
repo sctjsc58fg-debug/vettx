@@ -1,0 +1,135 @@
+import prisma from '../utils/prisma.js';
+import { env } from '../config/env.js';
+import { Network, AssetCode } from '@prisma/client';
+
+/**
+ * RPC watcher: polls for incoming transfers to shared deposit addresses and
+ * enqueues PROCESS_DEPOSIT / PROCESS_TOPUP jobs (webhook alternative).
+ * - EVM (Sepolia/Ethereum/BSC): eth_getLogs Transfer + native Transfer scan over recent blocks.
+ * - Solana: getSignaturesForAddress per deposit address, verified via ChainService.
+ * - BTC: Esplora address txs. XRP: account_tx. XMR: wallet-RPC get_transfers (in).
+ * Dedupe is DB-enforced: jobs carry txHash and creditTopUp/processVerifiedDeposit
+ * check the unique ledger idempotency key + DepositIntent @@unique([network,txHash])
+ * inside their transactions, so overlapping scans can never double-credit.
+ * Matching (order vs top-up, amount tiers) happens in EscrowService.matchAndCredit.
+ */
+function scaleDownLocal(raw: bigint, decimals: number): string {
+  const neg = raw < 0n; const a = neg ? -raw : raw; const base = 10n ** BigInt(decimals);
+  const w = a / base; const f = (a % base).toString().padStart(decimals, '0').replace(/0+$/, '');
+  return (neg ? '-' : '') + w.toString() + (f ? '.' + f : '');
+}
+async function rpcJson(url: string, body: unknown): Promise<any> {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error('RPC HTTP ' + r.status); return r.json();
+}
+export interface DetectedTransfer { txHash: string; network: Network; asset: AssetCode; toAddress: string; receivedAmount: string; confirmations: number; }
+
+export class DepositWatcher {
+  private lastBlock: Record<string, number> = {};
+  async scanEvm(network: Network, asset: AssetCode): Promise<number> {
+    // Native-only detection: scan block transactions for transfers TO our deposit
+    // addresses (native transfers emit no Transfer logs, so eth_getLogs token scans
+    // cannot detect them). Bounded per tick; lastBlock advances only over scanned
+    // blocks so a lagging watcher catches up on subsequent ticks. Downstream
+    // ChainService re-verifies every candidate before any credit.
+    const { rpcUrlFor } = await import('../config/networks.js');
+    const rpc = rpcUrlFor(network); if (!rpc) return 0;
+    const headRes = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] });
+    const head = parseInt(headRes?.result ?? '0x0', 16);
+    const fromBlock = Math.max(0, head - env.DEPOSIT_SCAN_BLOCKS);
+    const key = network + ':native';
+    const prev = this.lastBlock[key] ?? fromBlock;
+    const start = Math.max(fromBlock, prev);
+    const addrs = await prisma.depositAddress.findMany({ where: { network, asset, isActive: true }, select: { address: true }, orderBy: { createdAt: 'asc' }, take: 1000 });
+    if (!addrs.length) return 0;
+    const wanted = new Set(addrs.map((a) => a.address.toLowerCase()));
+    let found = 0;
+    const MAX_BLOCKS_PER_TICK = 1000;
+    let scannedTo = start - 1;
+    for (let n = start; n <= head && n < start + MAX_BLOCKS_PER_TICK; n++) {
+      const blockRes = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: ['0x' + n.toString(16), true] });
+      const txs: any[] = blockRes?.result?.transactions ?? [];
+      for (const tx of txs) {
+        const to = String(tx?.to ?? '').toLowerCase();
+        if (!to || !wanted.has(to) || !tx?.hash) continue;
+        await this.enqueueDetected({ txHash: String(tx.hash), network, asset, toAddress: to, receivedAmount: '0', confirmations: 0 }); found++;
+      }
+      scannedTo = n;
+    }
+    this.lastBlock[key] = scannedTo + 1;
+    return found;
+  }
+  async enqueueDetected(t: DetectedTransfer): Promise<void> {
+    const { jobService } = await import('./job.service.js');
+    await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t });
+  }
+  async scanAll(): Promise<number> {
+    if (env.CHAIN_PROVIDER !== 'real') return 0;
+    let n = 0;
+    const evm: Array<[Network, AssetCode]> = [[Network.SEPOLIA, AssetCode.ETH], [Network.ETHEREUM, AssetCode.ETH], [Network.BSC, AssetCode.BNB]];
+    for (const [net, asset] of evm) { try { n += await this.scanEvm(net, asset); } catch { /* RPC outage: retry next tick */ } }
+    try { n += await this.scanSolana(); } catch {}
+    try { n += await this.scanBtc(); } catch {}
+    try { n += await this.scanXrp(); } catch {}
+    try { n += await this.scanXmr(); } catch {}
+    return n;
+  }
+  async scanSolana(): Promise<number> {
+    const { rpcUrlFor } = await import('../config/networks.js');
+    const rpc = rpcUrlFor(Network.SOLANA_DEVNET) ?? rpcUrlFor(Network.SOLANA); if (!rpc) return 0;
+    const addrs = await prisma.depositAddress.findMany({ where: { network: { in: [Network.SOLANA, Network.SOLANA_DEVNET] }, asset: AssetCode.SOL, isActive: true }, take: 200 });
+    let found = 0;
+    for (const a of addrs) {
+      const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: [a.address, { limit: 20 }] });
+      for (const s of res?.result ?? []) { if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue; await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 }); found++; }
+    }
+    return found;
+  }
+  async scanBtc(): Promise<number> {
+    const esplora = (process.env.ESPLORA_API_URL || env.ESPLORA_API_URL || '').replace(/\/$/, ''); if (!esplora) return 0;
+    const addrs = await prisma.depositAddress.findMany({ where: { network: Network.BITCOIN, isActive: true }, take: 200 });
+    let found = 0;
+    for (const a of addrs) {
+      const r = await fetch(esplora + '/address/' + a.address + '/txs'); if (!r.ok) continue;
+      const txs = (await r.json()) as any[];
+      for (const t of txs) {
+        if (!t?.status?.confirmed) continue;
+        // Reliable per-address net: outputs paying this address minus inputs spending
+        // from it (change/outgoing). Only a net-positive tx is an incoming deposit;
+        // ChainService re-verifies authoritatively before any credit.
+        let paidSat = 0n; let spentSat = 0n;
+        for (const v of (t.vout ?? []) as any[]) if (v?.scriptpubkey_address === a.address) paidSat += BigInt(v.value ?? 0);
+        for (const v of (t.vin ?? []) as any[]) if (v?.prevout?.scriptpubkey_address === a.address) spentSat += BigInt(v.prevout?.value ?? 0);
+        const netSat = paidSat - spentSat;
+        if (netSat <= 0n) continue;
+        await this.enqueueDetected({ txHash: String(t.txid), network: Network.BITCOIN, asset: AssetCode.BTC, toAddress: a.address, receivedAmount: scaleDownLocal(netSat, 8), confirmations: Number(t.status?.confirmations ?? 0) }); found++;
+      }
+    }
+    return found;
+  }
+  async scanXrp(): Promise<number> {
+    const { rpcUrlFor } = await import('../config/networks.js');
+    const rpc = rpcUrlFor(Network.XRP); if (!rpc) return 0;
+    const addrs = await prisma.depositAddress.findMany({ where: { network: Network.XRP, isActive: true }, take: 200 });
+    let found = 0;
+    for (const a of addrs) {
+      const res0 = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'account_tx', params: [{ account: a.address, limit: 20, forward: false }] }).catch(() => null);
+      for (const t of res0?.result?.transactions ?? []) { const hash = String(t?.tx?.hash ?? ''); if (!hash) continue; await this.enqueueDetected({ txHash: hash, network: Network.XRP, asset: AssetCode.XRP, toAddress: a.address, receivedAmount: '0', confirmations: 1 }); found++; }
+    }
+    return found;
+  }
+  async scanXmr(): Promise<number> {
+    const url = process.env.XMR_WALLET_RPC_URL || env.XMR_WALLET_RPC_URL; if (!url) return 0;
+    // Wallet RPC is the only reliable XMR source: it decrypts amount + subaddress per
+    // transfer. Skip double-spends; downstream re-verifies via get_transfer_by_txid.
+    const res = await rpcJson(url, { jsonrpc: '2.0', id: 1, method: 'get_transfers', params: { in: true, out: false, pending: true, available: true, failed: false } });
+    let found = 0;
+    for (const t of res?.result?.in ?? []) {
+      const hash = String(t.txid ?? ''); if (!hash || t.double_spend_seen) continue;
+      await this.enqueueDetected({ txHash: hash, network: Network.MONERO, asset: AssetCode.XMR, toAddress: String(t.address ?? ''), receivedAmount: scaleDownLocal(BigInt(t.amount ?? 0), 12), confirmations: Number(t.confirmations ?? 0) }); found++;
+    }
+    return found;
+  }
+}
+export const depositWatcher = new DepositWatcher();
+export async function scanOnce(): Promise<number> { return depositWatcher.scanAll(); }

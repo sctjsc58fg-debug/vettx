@@ -1,0 +1,10 @@
+export function parseDecimalToBigInt(v: string): bigint;
+export function bigintToDecimalString(v: bigint): string;
+export function canonicalAmount(amount: string): string;
+export function amountsEqual(a: string, b: string): boolean;
+export function isListedDenomination(amount: string, list: readonly string[]): boolean;
+export function poolAccount(network: string, asset: string, amount: string): string;
+export function shuffleIds<T>(ids: T[], seed: Uint8Array): T[];
+export function claimUnspent(note: { status: string } | null | undefined): boolean;
+export function ledgerBalance(rows: Array<{ amount: string; entryType: string; account: string; counterAccount?: string | null }>, account: string): bigint;
+export function debitExact(balance: bigint, denomination: string): bigint | null;

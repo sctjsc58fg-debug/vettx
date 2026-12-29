@@ -1,0 +1,21 @@
+-- Preload accounts, withdrawals, auditable settlement batching; SEPOLIA/XRP/MONERO/SOLANA_DEVNET networks; XMR asset.
+ALTER TYPE "Network" ADD VALUE 'SEPOLIA';
+ALTER TYPE "Network" ADD VALUE 'XRP';
+ALTER TYPE "Network" ADD VALUE 'MONERO';
+ALTER TYPE "Network" ADD VALUE 'SOLANA_DEVNET';
+ALTER TYPE "AssetCode" ADD VALUE 'XMR';
+CREATE TYPE "WalletAccountStatus" AS ENUM ('ACTIVE','SUSPENDED');
+CREATE TYPE "WithdrawalStatus" AS ENUM ('PENDING','BROADCAST','CONFIRMED','FAILED','REJECTED');
+CREATE TYPE "BatchStatus" AS ENUM ('OPEN','CLOSED','SETTLED');
+CREATE TABLE "WalletAccount" ("id" TEXT NOT NULL,"userId" TEXT NOT NULL,"status" "WalletAccountStatus" NOT NULL DEFAULT 'ACTIVE',"version" INTEGER NOT NULL DEFAULT 0,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMP(3) NOT NULL, PRIMARY KEY ("id"));
+CREATE UNIQUE INDEX "WalletAccount_userId_key" ON "WalletAccount"("userId");
+ALTER TABLE "WalletAccount" ADD CONSTRAINT "WalletAccount_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+CREATE TABLE "SettlementBatch" ("id" TEXT NOT NULL,"network" "Network" NOT NULL,"asset" "AssetCode" NOT NULL,"status" "BatchStatus" NOT NULL DEFAULT 'OPEN',"totalAmount" DECIMAL(36,18) NOT NULL DEFAULT 0,"itemCount" INTEGER NOT NULL DEFAULT 0,"payoutTxHash" TEXT,"memo" TEXT,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMP(3) NOT NULL, PRIMARY KEY ("id"));
+CREATE INDEX "SettlementBatch_network_asset_status_idx" ON "SettlementBatch"("network","asset","status");
+CREATE TABLE "Withdrawal" ("id" TEXT NOT NULL,"userId" TEXT NOT NULL,"walletAccountId" TEXT NOT NULL,"network" "Network" NOT NULL,"asset" "AssetCode" NOT NULL,"amount" DECIMAL(36,18) NOT NULL,"toAddress" TEXT NOT NULL,"status" "WithdrawalStatus" NOT NULL DEFAULT 'PENDING',"idempotencyKey" TEXT NOT NULL,"ledgerRef" TEXT,"txHash" TEXT,"batchId" TEXT,"failureReason" TEXT,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMP(3) NOT NULL, PRIMARY KEY ("id"));
+CREATE UNIQUE INDEX "Withdrawal_idempotencyKey_key" ON "Withdrawal"("idempotencyKey");
+CREATE INDEX "Withdrawal_userId_status_createdAt_idx" ON "Withdrawal"("userId","status","createdAt" DESC);
+CREATE INDEX "Withdrawal_network_asset_status_idx" ON "Withdrawal"("network","asset","status");
+CREATE INDEX "Withdrawal_batchId_idx" ON "Withdrawal"("batchId");
+ALTER TABLE "Withdrawal" ADD CONSTRAINT "Withdrawal_walletAccountId_fkey" FOREIGN KEY ("walletAccountId") REFERENCES "WalletAccount"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "Withdrawal" ADD CONSTRAINT "Withdrawal_batchId_fkey" FOREIGN KEY ("batchId") REFERENCES "SettlementBatch"("id") ON DELETE SET NULL ON UPDATE CASCADE;

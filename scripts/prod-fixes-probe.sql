@@ -1,0 +1,1 @@
+SELECT email, "emailVerifiedAt" IS NOT NULL AS verified, role FROM "User" ORDER BY "createdAt" DESC LIMIT 8;

@@ -1,0 +1,255 @@
+import { z } from 'zod';
+import { validateMnemonic } from 'bip39';
+
+/**
+ * Centralised, fail-fast environment validation.
+ * - Production secrets must be >= 64 chars and not known placeholders.
+ * - JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must differ.
+ * - CORS origins must be an explicit allow-list (no "*"), HTTPS in production.
+ * - TRUST_PROXY defaults to false; only enable behind a known proxy.
+ */
+
+const KNOWN_PLACEHOLDER_PATTERNS = [
+  /change[-_ ]?me/i,
+  /super-secure/i,
+  /placeholder/i,
+  /example/i,
+  /marketplace_secret/i,
+  /^secret$/i,
+  /^password/i,
+];
+
+function isPlaceholder(value: string): boolean {
+  return KNOWN_PLACEHOLDER_PATTERNS.some((re) => re.test(value));
+}
+
+function strongSecret(field: string) {
+  return z
+    .string()
+    .min(64, field + ' must be at least 64 characters')
+    .refine((v) => !isPlaceholder(v), {
+      message: field + ' must not be a placeholder - generate a random secret (openssl rand -hex 64)',
+    });
+}
+
+export const passwordPolicy = z
+  .string()
+  .min(12, 'Password must be at least 12 characters')
+  .max(128, 'Password must be at most 128 characters')
+  .regex(/[A-Z]/, 'Password must contain an uppercase letter')
+  .regex(/[a-z]/, 'Password must contain a lowercase letter')
+  .regex(/[0-9]/, 'Password must contain a number')
+  .regex(/[^A-Za-z0-9]/, 'Password must contain a symbol');
+
+const duration = z.string().regex(/^\d+[smhd]$/, 'Duration must look like 15m, 1h, 7d');
+
+const envSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+    PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+    HOST: z.string().min(1).default('0.0.0.0'),
+    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+    TRUST_PROXY: z.string().optional().transform((v) => v === 'true'),
+    DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
+    JWT_ACCESS_SECRET: strongSecret('JWT_ACCESS_SECRET'),
+    JWT_REFRESH_SECRET: strongSecret('JWT_REFRESH_SECRET'),
+    JWT_ACCESS_EXPIRES_IN: duration.default('15m'),
+    JWT_REFRESH_EXPIRES_IN: duration.default('7d'),
+    ARGON2_MEMORY_COST: z.coerce.number().int().min(19456).max(262144).default(65536),
+    ARGON2_TIME_COST: z.coerce.number().int().min(2).max(10).default(3),
+    ARGON2_PARALLELISM: z.coerce.number().int().min(1).max(8).default(1),
+    CORS_ORIGIN: z.string().trim().default('http://localhost:3000'),
+    RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(200),
+    RATE_LIMIT_TIME_WINDOW: z.string().default('1 minute'),
+    RATE_LIMIT_AUTH_MAX: z.coerce.number().int().min(1).default(10),
+    RATE_LIMIT_AUTH_WINDOW: z.string().default('1 minute'),
+    BODY_LIMIT: z.coerce.number().int().min(1024).max(1048576).default(65536),
+    SMTP_HOST: z.string().optional(),
+    SMTP_PORT: z.coerce.number().int().min(1).max(65535).optional(),
+    SMTP_SECURE: z.string().optional().transform((v) => v === 'true'),
+    SMTP_USER: z.string().optional(),
+    SMTP_PASS: z.string().optional(),
+    SMTP_FROM: z.string().default('P2P Marketplace <noreply@marketplace.local>'),
+    APP_URL: z.string().url().default('http://localhost:3000'),
+    FRONTEND_URL: z.string().url().default('http://localhost:5173'),
+    SEED_ON_START: z.string().optional().transform((v) => v === 'true'),
+    SEED_ADMIN_EMAIL: z.string().email().toLowerCase().trim().optional(),
+    SEED_ADMIN_PASSWORD: z.string().max(128).optional(),
+    ENABLE_SWAGGER: z.string().optional().transform((v) => v === 'true'),
+    // 32-byte key (64 hex chars or base64) encrypting TOTP secrets at rest.
+    TOTP_ENC_KEY: z.string().min(32, 'TOTP_ENC_KEY must be at least 32 characters (use 64 hex chars)').refine((v) => /^[0-9a-fA-F]{64}$/.test(v) || Buffer.from(v, 'base64').length === 32, { message: 'TOTP_ENC_KEY must be 64 hex chars (or base64 encoding of 32 bytes)' }).optional(),
+    // When true, unverified emails cannot log in. Default true.
+    // --- Crypto custody: real RPC verification only; no mock provider in runtime. ---
+    ESCROW_ENABLED: z.string().optional().transform((v) => v !== 'false'),
+    WALLET_MASTER_SECRET: z.string().min(32).optional(),
+    WALLET_MNEMONIC: z.string().optional(),
+    BTC_FEE_SAT_VBYTE: z.coerce.number().min(1).max(10000).default(10),
+    ESPLORA_API_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    DEPOSIT_SCAN_INTERVAL_SEC: z.coerce.number().int().min(5).max(3600).default(30),
+    DEPOSIT_SCAN_BLOCKS: z.coerce.number().int().min(10).max(100000).default(2000),
+    SIGNER_ENABLED: z.string().optional().transform((v) => v === 'true'),
+    SIGNER_URL: z.string().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid SIGNER_URL'}).optional(),
+    SIGNER_SHARED_SECRET: z.string().min(32).optional(),
+    SIGNER_PORT: z.coerce.number().int().min(1).max(65535).optional(),
+    // Hard signer-side ceiling per broadcast (decimal string, same units as asset).
+    // A caller with the shared token still cannot drain more than this per send.
+    SIGNER_MAX_SEND_AMOUNT: z.string().regex(/^\d+(\.\d{1,18})?$/, { message: 'SIGNER_MAX_SEND_AMOUNT must be a positive decimal string' }).default('100000'),
+    PAYMENT_DETAILS_ENC_KEY: z.string().min(32).optional(),
+    WEBHOOK_SECRET: z.string().min(16).optional(),
+    WEBHOOK_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),
+    CHAIN_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    BTC_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(3),
+    ETH_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(12),
+    TRON_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(19),
+    SOL_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(32),
+    BSC_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(15),
+    DEPOSIT_MIN_DEFAULT: z.string().default('0'), // decimal string string, per-asset overrides via code map
+    // Platform profit: 1% (100bps) by default, hard-capped at 2% (200bps). Charged once at
+    // release (net of payout) and broadcast to PLATFORM_FEE_ADDRESSES_JSON wallet per network.
+    ESCROW_FEE_BPS: z.coerce.number().int().min(100).max(200).default(100),
+    DEPOSIT_EXPIRY_MINUTES: z.coerce.number().int().min(5).max(10080).default(1440),
+    FIAT_EXPIRY_MINUTES: z.coerce.number().int().min(5).max(10080).default(1440),
+    CHAIN_PROVIDER: z.literal('real').default('real'),
+    SEPOLIA_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    SEPOLIA_CHAIN_ID: z.coerce.number().int().default(11155111),
+    ETH_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    BSC_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    TRON_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    BTC_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    BTC_NETWORK: z.enum(['mainnet','signet','regtest','testnet']).default('signet'),
+    SOLANA_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).default('https://api.devnet.solana.com'),
+    SOLANA_CLUSTER: z.enum(['mainnet-beta','devnet','testnet']).default('devnet'),
+    XRP_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).default('https://s.altnet.rippletest.net:51234'),
+    XMR_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    XMR_WALLET_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    HOT_WALLET_LIMIT: z.string().default('0'), // decimal-string max hot balance per network/asset guard (0=unlimited)
+    // Hardcoded platform profit wallet(s), JSON map network->native address, e.g.
+    // {"SEPOLIA":"0x...","BITCOIN":"tb1...","SOLANA_DEVNET":"..."}. REQUIRED (per network in
+    // use) whenever a fee is charged; release fails closed before claim if missing/invalid.
+    PLATFORM_FEE_ADDRESSES_JSON: z.string().optional(),
+    AUTO_RELEASE_DEFAULT: z.string().optional().transform((v) => v === 'true'),
+    EMAIL_VERIFICATION_REQUIRED: z.string().optional().transform((v) => v !== 'false'),
+    // Custodial fixed-denomination pool (mixer) is a BUILTIN feature: always enabled,
+    // not feature-flagged. (MIXER_ENABLED env is ignored/removed.)
+    MIXER_MIN_EPOCH_NOTES: z.coerce.number().int().min(1).max(10000).default(2),
+    MIXER_MIN_DELAY_SEC: z.coerce.number().int().min(0).max(86400).default(60),
+    ADDRESS_BLOCKLIST: z.string().default(''),
+    // --- Custody hardening: claim-first broadcast, velocity, rate limits, KMS, reconciliation ---
+    TOTP_STEP_UP_REQUIRED: z.string().optional().transform((v) => v !== 'false'), // fresh TOTP code for withdrawals / payout changes
+    WITHDRAWAL_TX_LIMIT: z.string().default('1000'), // max single withdrawal (decimal string)
+    WITHDRAWAL_DAILY_LIMIT: z.string().default('10000'), // rolling 24h withdrawal cap (decimal string)
+    RATE_LIMIT_MONEY_MAX: z.coerce.number().int().min(1).default(15), // tighter than RATE_LIMIT_MAX
+    RATE_LIMIT_MONEY_WINDOW: z.string().default('1 minute'),
+    RECONCILE_INTERVAL_SEC: z.coerce.number().int().min(10).max(3600).default(300), // 5-15 min recommended
+    RECONCILE_STUCK_MINUTES: z.coerce.number().int().min(1).max(1440).default(5),
+    AUTO_RELEASE_INTERVAL_SEC: z.coerce.number().int().min(5).max(600).default(30),
+    // --- Redis / multi-instance (discussion store, rate-limit store, BullMQ transport) ---
+    REDIS_URL: z.string().refine((v) => !v || /^rediss?:\/\//.test(v), { message: 'REDIS_URL must start with redis:// or rediss://' }).optional(),
+    DISCUSSION_STORE: z.enum(['memory', 'redis']).optional(), // default: redis when REDIS_URL set, else memory
+    DISCUSSION_TTL_SEC: z.coerce.number().int().min(0).max(31536000).default(604800), // 7 days; 0 = no expiry
+    PROCESS_ROLE: z.enum(['api', 'worker', 'all']).default('all'),
+    JOB_QUEUE: z.enum(['db', 'bullmq']).optional(), // default: bullmq when REDIS_URL set, else db polling
+    WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(5),
+    // --- Fee caps (signer enforces; 0 = disabled) ---
+    EVM_MAX_FEE_GWEI: z.coerce.number().min(0).max(100000).default(0),
+    EVM_MAX_PRIORITY_GWEI: z.coerce.number().min(0).max(100000).default(0),
+    EVM_GAS_BUFFER_PCT: z.coerce.number().int().min(0).max(200).default(20),
+    BTC_MAX_FEE_SAT_VBYTE: z.coerce.number().min(0).max(10000).default(0),
+    // Seller release trigger step-up. Default true in production, false otherwise (back-compat for dev).
+    TOTP_STEP_UP_ON_RELEASE: z.string().optional().transform((v) => v ? v === 'true' : process.env.NODE_ENV === 'production'),
+  })
+  .superRefine((data, ctx) => {
+    if (data.ESCROW_ENABLED) {
+      const hasRemote = Boolean(data.SIGNER_ENABLED && data.SIGNER_URL && data.SIGNER_SHARED_SECRET);
+      if (!data.WALLET_MASTER_SECRET && !hasRemote) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WALLET_MASTER_SECRET'], message: 'WALLET_MASTER_SECRET required when escrow enabled unless remote SIGNER_ENABLED+SIGNER_URL+SIGNER_SHARED_SECRET' });
+      else if (data.NODE_ENV === 'production' && data.WALLET_MASTER_SECRET && data.WALLET_MASTER_SECRET.length < 64) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WALLET_MASTER_SECRET'], message: 'WALLET_MASTER_SECRET must be >=64 chars in production' });
+      if (!data.WEBHOOK_SECRET) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WEBHOOK_SECRET'], message: 'WEBHOOK_SECRET required when escrow enabled' });
+      if (!data.PAYMENT_DETAILS_ENC_KEY) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['PAYMENT_DETAILS_ENC_KEY'], message: 'PAYMENT_DETAILS_ENC_KEY required when escrow enabled' });
+      const secs = [data.WALLET_MASTER_SECRET, data.WEBHOOK_SECRET, data.PAYMENT_DETAILS_ENC_KEY].filter(Boolean);
+      if (new Set(secs).size !== secs.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WALLET_MASTER_SECRET'], message: 'Escrow secrets must all differ' });
+      for (const [field, val] of [['WALLET_MASTER_SECRET', data.WALLET_MASTER_SECRET], ['WEBHOOK_SECRET', data.WEBHOOK_SECRET], ['PAYMENT_DETAILS_ENC_KEY', data.PAYMENT_DETAILS_ENC_KEY]] as const) {
+        if (val && isPlaceholder(val)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: field + ' must not be a placeholder - generate a random secret' });
+      }
+      if (data.NODE_ENV === 'production') {
+        if (data.WEBHOOK_SECRET && data.WEBHOOK_SECRET.length < 32) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WEBHOOK_SECRET'], message: 'WEBHOOK_SECRET must be >=32 chars in production' });
+        if (data.PAYMENT_DETAILS_ENC_KEY && !/^[0-9a-fA-F]{64}$/.test(data.PAYMENT_DETAILS_ENC_KEY)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['PAYMENT_DETAILS_ENC_KEY'], message: 'PAYMENT_DETAILS_ENC_KEY must be 64 hex chars in production' });
+        if (!data.TOTP_ENC_KEY) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['TOTP_ENC_KEY'], message: 'TOTP_ENC_KEY is required in production' });
+      }
+      if (data.WALLET_MNEMONIC && !validateMnemonic(data.WALLET_MNEMONIC.trim())) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WALLET_MNEMONIC'], message: 'WALLET_MNEMONIC is not a valid BIP39 mnemonic' });
+      // SIGNER_ENABLED=true broadcasts with local env-derived keys (WALLET_MASTER_SECRET /
+      // WALLET_MNEMONIC). (Removed the unused KMS stub: it was never wired to any signer.)
+      if (data.SIGNER_ENABLED) {
+        if (data.NODE_ENV === 'production' && data.CHAIN_PROVIDER !== 'real') {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SIGNER_ENABLED'], message: 'SIGNER_ENABLED=true requires CHAIN_PROVIDER=real' });
+        }
+        if (!data.SIGNER_URL) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SIGNER_URL'], message: 'SIGNER_URL required when SIGNER_ENABLED=true (e.g. http://127.0.0.1:8081)' });
+        }
+        if (!data.SIGNER_SHARED_SECRET || data.SIGNER_SHARED_SECRET.length < 32) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SIGNER_SHARED_SECRET'], message: 'SIGNER_SHARED_SECRET (>=32) required when SIGNER_ENABLED=true' });
+        }
+        // Keys live in the signer process; API master secret optional when remote derive is used.
+      }
+    }
+    if (data.PLATFORM_FEE_ADDRESSES_JSON) {
+      try {
+        const parsed = JSON.parse(data.PLATFORM_FEE_ADDRESSES_JSON) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+        const validNetworks = ['BITCOIN', 'ETHEREUM', 'TRON', 'SOLANA', 'BSC', 'SEPOLIA', 'XRP', 'MONERO', 'SOLANA_DEVNET'];
+        for (const [k, v] of Object.entries(parsed)) {
+          if (!validNetworks.includes(k)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['PLATFORM_FEE_ADDRESSES_JSON'], message: 'Unknown network key in PLATFORM_FEE_ADDRESSES_JSON: ' + k });
+          if (typeof v !== 'string' || v.length < 10) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['PLATFORM_FEE_ADDRESSES_JSON'], message: 'PLATFORM_FEE_ADDRESSES_JSON[' + k + '] must be a native address string' });
+        }
+      } catch (e) {
+        if (e instanceof z.ZodError) throw e;
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['PLATFORM_FEE_ADDRESSES_JSON'], message: 'PLATFORM_FEE_ADDRESSES_JSON must be a JSON object mapping network -> address' });
+      }
+    }
+    if (data.RATE_LIMIT_MONEY_MAX >= data.RATE_LIMIT_MAX) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['RATE_LIMIT_MONEY_MAX'], message: 'RATE_LIMIT_MONEY_MAX must be tighter than RATE_LIMIT_MAX' });
+    }
+    for (const [field, val] of [['WITHDRAWAL_TX_LIMIT', data.WITHDRAWAL_TX_LIMIT], ['WITHDRAWAL_DAILY_LIMIT', data.WITHDRAWAL_DAILY_LIMIT]] as const) {
+      if (!/^\d+(\.\d{1,18})?$/.test(val) || !/^[1-9]/.test(val)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: field + ' must be a positive decimal string' });
+      }
+    }
+    if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['JWT_REFRESH_SECRET'], message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET' });
+    }
+    const origins = data.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+    if (origins.includes('*')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['CORS_ORIGIN'], message: 'CORS_ORIGIN must be an explicit allow-list, not "*"' });
+    }
+    if (data.NODE_ENV === 'production') {
+      for (const origin of origins) {
+        if (origin.startsWith('http://') && !/localhost|127\.0\.0\.1/.test(origin)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['CORS_ORIGIN'], message: 'CORS_ORIGIN "' + origin + '" must use HTTPS in production' });
+        }
+      }
+      if (data.SEED_ON_START) {
+        if (!data.SEED_ADMIN_EMAIL || !data.SEED_ADMIN_PASSWORD) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SEED_ADMIN_PASSWORD'], message: 'SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD are required when SEED_ON_START=true' });
+        } else {
+          const parsed = passwordPolicy.safeParse(data.SEED_ADMIN_PASSWORD);
+          if (!parsed.success) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SEED_ADMIN_PASSWORD'], message: 'SEED_ADMIN_PASSWORD is too weak: ' + parsed.error.issues.map((i) => i.message).join('; ') });
+          }
+          if (isPlaceholder(data.SEED_ADMIN_PASSWORD)) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SEED_ADMIN_PASSWORD'], message: 'SEED_ADMIN_PASSWORD must not be a placeholder' });
+          }
+        }
+      }
+    }
+  });
+
+const parsed = envSchema.safeParse(process.env);
+if (!parsed.success) {
+  const summary = parsed.error.issues.map((i) => '  - ' + (i.path.join('.') || '(root)') + ': ' + i.message);
+  console.error(['Invalid environment variables:', ...summary].join('\n'));
+  process.exit(1);
+}
+
+export const env = parsed.data;
+export type Env = z.infer<typeof envSchema>;
+export const corsOrigins: string[] = env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+export const swaggerEnabled = env.ENABLE_SWAGGER || env.NODE_ENV !== 'production';

@@ -1,0 +1,829 @@
+// P2P crypto marketplace schema.
+// Money is stored as fixed-precision Decimal(36,18) for crypto amounts
+// (fiat prices use Decimal(12,2)). All monetary mutations must go through
+// transactions; see services/order.service.ts.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pg_trgm]
+}
+
+enum Role {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum KycStatus {
+  NONE
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum ListingStatus {
+  DRAFT
+  ACTIVE
+  SOLD
+  ARCHIVED
+  FLAGGED
+}
+
+enum OrderStatus {
+  INTEREST
+  ACCEPTED
+  AWAITING_PAYMENT_DETAILS
+  AWAITING_DEPOSIT
+  CRYPTO_LOCKED
+  FIAT_SENT
+  RELEASED
+  COMPLETED
+  CANCELLED
+  DISPUTED
+  EXPIRED
+}
+
+enum ReportStatus {
+  PENDING
+  REVIEWED
+  RESOLVED
+  DISMISSED
+}
+
+
+enum Network {
+  BITCOIN
+  ETHEREUM
+  TRON
+  SOLANA
+  BSC
+  SEPOLIA
+  XRP
+  MONERO
+  SOLANA_DEVNET
+}
+
+enum DepositStatus {
+  PENDING
+  DETECTED
+  CONFIRMING
+  CREDITED
+  UNDERPAID
+  OVERPAID
+  REORGED
+  EXPIRED
+  FAILED
+  UNMATCHED
+}
+
+enum SignerBroadcastStatus {
+  CLAIMED
+  COMPLETED
+  FAILED
+}
+
+enum LedgerEntryType {
+  DEPOSIT_CREDIT
+  ESCROW_LOCK
+  ESCROW_RELEASE
+  ESCROW_REFUND
+  REVERSAL
+  FEE
+  WITHDRAWAL
+}
+
+enum PaymentMethod {
+  BANK_TRANSFER
+  CASH
+  OTHER
+}
+
+enum DisputeStatus {
+  OPEN
+  RESOLVED
+  REJECTED
+}
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  DONE
+  FAILED
+  DEAD
+}
+
+enum WebhookEventStatus {
+  RECEIVED
+  PROCESSING
+  PROCESSED
+  DUPLICATE
+  FAILED
+  DEAD
+}
+
+enum AssetCode {
+  BTC
+  ETH
+  USDT
+  USDC
+  SOL
+  BNB
+  XRP
+  XMR
+  TRX
+  ADA
+  OTHER
+}
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  firstName     String?
+  lastName      String?
+  displayName   String?
+  avatarUrl     String?
+  role          Role      @default(USER)
+  kycStatus     KycStatus @default(NONE)
+  isBanned      Boolean   @default(false)
+  banReason     String?
+  bannedUntil   DateTime?
+  location      String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+  // Email verification: null until the signup link is confirmed.
+  emailVerifiedAt DateTime?
+  // Authenticator-app (TOTP) 2FA. Secret is AES-256-GCM encrypted at rest;
+  // null until the user confirms enrollment. totpLastStep prevents code replay.
+  totpSecretEnc   String?
+  totpEnabledAt   DateTime?
+  totpLastStep    BigInt?
+
+  listings          Listing[]
+  sentMessages      Message[]       @relation("SentMessages")
+  conversationsA    Conversation[]  @relation("UserA")
+  conversationsB    Conversation[]  @relation("UserB")
+  buyerOrders       Order[]         @relation("BuyerOrders")
+  sellerOrders      Order[]         @relation("SellerOrders")
+  refreshTokens     RefreshToken[]
+  passwordResets    PasswordResetToken[]
+  emailVerifications EmailVerificationToken[]
+  totpRecoveryCodes TotpRecoveryCode[]
+  reportsMade       Report[]        @relation("ReportsMade")
+  reportsResolved   Report[]        @relation("ReportsResolved")
+  depositAddresses  DepositAddress[]
+  depositIntents    DepositIntent[]
+  payoutAddresses   PayoutAddress[]
+  ledgerEntries     EscrowLedgerEntry[]
+  paymentDetailsSubmitted OrderPaymentDetails[]
+  disputesOpened    Dispute[]       @relation("DisputeOpener")
+  disputesResolved  Dispute[]       @relation("DisputeResolver")
+  walletAccount     WalletAccount?
+  poolNotes         PoolNote[]
+  poolPayouts       PoolPayout[]
+
+  @@index([email])
+  @@index([role])
+  @@index([deletedAt])
+  @@index([isBanned, deletedAt])
+  @@index([createdAt])
+}
+
+model Category {
+  id          String    @id @default(cuid())
+  name        String    @unique
+  slug        String    @unique
+  description String?
+  parentId    String?
+  parent      Category? @relation("CategoryTree", fields: [parentId], references: [id])
+  children    Category[] @relation("CategoryTree")
+  listings    Listing[]
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  @@index([slug])
+  @@index([parentId])
+  @@index([deletedAt])
+}
+
+model Listing {
+  id          String        @id @default(cuid())
+  title       String
+  description String
+  // Price of 1 unit of `asset` in `currency` (fiat quote).
+  price       Decimal       @db.Decimal(12, 2)
+  currency    String        @default("USD")
+  // Crypto asset being sold (BTC/ETH/USDT/...). Defaults keep old rows valid.
+  asset       AssetCode     @default(OTHER)
+  minAmount   Decimal?      @db.Decimal(36, 18)
+  maxAmount   Decimal?      @db.Decimal(36, 18)
+  status      ListingStatus @default(DRAFT)
+  location    String?
+  images      String[]
+  sellerId    String
+  seller      User          @relation(fields: [sellerId], references: [id])
+  categoryId  String
+  category    Category      @relation(fields: [categoryId], references: [id])
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+  soldAt      DateTime?
+
+  orders        Order[]
+  reports       Report[]
+
+  @@index([sellerId])
+  @@index([categoryId])
+  @@index([status])
+  @@index([price])
+  @@index([location])
+  @@index([createdAt])
+  @@index([deletedAt])
+  // Hot marketplace query: public listings by status + newest first.
+  @@index([status, createdAt(sort: Desc)])
+  @@index([status, price])
+  @@index([asset, status])
+  @@index([sellerId, status])
+}
+
+
+model Conversation {
+  id            String    @id @default(cuid())
+  userAId       String
+  userA         User      @relation("UserA", fields: [userAId], references: [id])
+  userBId       String
+  userB         User      @relation("UserB", fields: [userBId], references: [id])
+  listingId     String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastMessageAt DateTime?
+
+  messages Message[]
+
+  @@unique([userAId, userBId, listingId])
+  @@index([userAId])
+  @@index([userBId])
+  @@index([lastMessageAt])
+  @@index([userAId, lastMessageAt(sort: Desc)])
+  @@index([userBId, lastMessageAt(sort: Desc)])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation("SentMessages", fields: [senderId], references: [id])
+  content        String
+  isRead         Boolean      @default(false)
+  readAt         DateTime?
+  createdAt      DateTime     @default(now())
+  deletedAt      DateTime?
+
+  @@index([conversationId])
+  @@index([senderId])
+  @@index([createdAt])
+  @@index([conversationId, createdAt(sort: Desc)])
+  @@index([conversationId, isRead])
+}
+
+model Order {
+  id          String      @id @default(cuid())
+  listingId   String
+  listing     Listing     @relation(fields: [listingId], references: [id])
+  buyerId     String
+  buyer       User        @relation("BuyerOrders", fields: [buyerId], references: [id])
+  sellerId    String
+  seller      User        @relation("SellerOrders", fields: [sellerId], references: [id])
+  status      OrderStatus @default(INTEREST)
+  message     String?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  completedAt DateTime?
+  // --- Escrow snapshot (set at creation, never recomputed from live listing) ---
+  escrowNetwork       Network?
+  escrowAsset         AssetCode?
+  expectedCryptoAmount Decimal? @db.Decimal(36, 18)
+  fiatPriceSnapshot   Decimal? @db.Decimal(12, 2)
+  fiatCurrency        String?
+  // Buyer payout destination (address string, public chain data; must match a preregistered PayoutAddress at release)
+  buyerPayoutAddress  String?
+  fiatReference       String?
+  fiatProofHash       String?
+  fiatSentAmount      Decimal? @db.Decimal(12, 2)
+  fiatSentAt          DateTime?
+  depositExpiresAt    DateTime?
+  fiatExpiresAt       DateTime?
+  autoReleaseAt       DateTime?
+  paymentDetailsConfirmedAt DateTime?
+  lockedAmount        Decimal? @db.Decimal(36, 18)
+  lockedTxHash        String?
+  releasedAt          DateTime?
+  releasedTxHash      String?
+  reorgFlag           Boolean @default(false)
+  version             Int @default(0)
+  paymentDetails      OrderPaymentDetails?
+  depositIntents      DepositIntent[]
+  ledgerEntries       EscrowLedgerEntry[]
+  disputes            Dispute[]
+  discussion          EscrowDiscussion?
+
+  @@index([listingId])
+  @@index([buyerId])
+  @@index([sellerId])
+  @@index([status])
+  @@index([buyerId, status, createdAt(sort: Desc)])
+  @@index([sellerId, status, createdAt(sort: Desc)])
+  @@index([listingId, buyerId, status])
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  // SHA-256 hash of the opaque refresh token (never store the raw token).
+  token     String    @unique
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime  @default(now())
+  revokedAt DateTime?
+
+  @@index([userId])
+  @@index([token])
+  @@index([expiresAt])
+  @@index([userId, revokedAt])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([token])
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model EmailVerificationToken {
+  id        String   @id @default(cuid())
+  // SHA-256 hash of the raw token (same storage rule as refresh/reset tokens).
+  token     String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([token])
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model TotpRecoveryCode {
+  id        String   @id @default(cuid())
+  // SHA-256 hash of the normalized recovery code; raw codes shown only once.
+  codeHash  String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([userId, usedAt])
+}
+
+model Report {
+  id           String       @id @default(cuid())
+  reporterId   String
+  reporter     User       @relation("ReportsMade", fields: [reporterId], references: [id])
+  listingId    String?
+  listing      Listing?   @relation(fields: [listingId], references: [id])
+  reason       String
+  details      String?
+  status       ReportStatus @default(PENDING)
+  resolvedById String?
+  resolvedBy   User?      @relation("ReportsResolved", fields: [resolvedById], references: [id])
+  resolution   String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@index([status])
+  @@index([listingId])
+  @@index([reporterId])
+  @@index([status, createdAt(sort: Desc)])
+}
+
+// ===================== Escrow / deposits / ledger =====================
+// Custody-by-network (see README + services/wallet.service.ts): BTC = native
+// multisig, Ethereum/TRON = smart-contract escrow, Solana = program escrow.
+// The mock provider in this stage performs NO real chain custody; all money
+// movement below is internal double-entry accounting mirrored by WalletService.
+
+model DepositAddress {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  network         Network
+  asset           AssetCode
+  address         String
+  derivationIndex Int @default(0)
+  isActive        Boolean @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  depositIntents  DepositIntent[]
+  @@unique([network, address])
+  @@index([userId, network, asset])
+  @@index([address])
+}
+
+model DepositIntent {
+  id                  String @id @default(cuid())
+  orderId             String?
+  order               Order? @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  userId              String
+  user                User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  depositAddressId    String?
+  depositAddress      DepositAddress? @relation(fields: [depositAddressId], references: [id])
+  network             Network
+  asset               AssetCode
+  expectedAmount      Decimal? @db.Decimal(36, 18)
+  receivedAmount      Decimal? @db.Decimal(36, 18)
+  status              DepositStatus @default(PENDING)
+  txHash              String?
+  confirmations       Int @default(0)
+  requiredConfirmations Int @default(3)
+  // TOPUP accepts any amount. POOL accepts one fixed denomination only.
+  kind                DepositIntentKind @default(TOPUP)
+  explorerUrl         String?
+  feeAmount           Decimal? @db.Decimal(36, 18)
+  creditedAt          DateTime?
+  expiresAt           DateTime?
+  failureReason       String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  @@index([userId, status])
+  @@index([orderId, status])
+  @@index([network, asset, status])
+  @@index([userId, network, asset, status, createdAt])
+  @@index([txHash])
+  @@unique([network, txHash])
+}
+
+model EscrowLedgerEntry {
+  id              String @id @default(cuid())
+  orderId         String?
+  order           Order? @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  userId          String?
+  user            User? @relation(fields: [userId], references: [id])
+  entryType       LedgerEntryType
+  // double-entry style account labels, e.g. "escrow:<orderId>", "user:<userId>:available"
+  account         String
+  counterAccount  String?
+  amount          Decimal @db.Decimal(36, 18)
+  asset           AssetCode
+  network         Network?
+  txRef           String?
+  idempotencyKey  String @unique
+  balanceAfter    Decimal? @db.Decimal(36, 18)
+  memo            String?
+  createdAt       DateTime @default(now())
+  @@index([orderId, createdAt])
+  @@index([userId, createdAt])
+  @@index([entryType, createdAt])
+  @@index([txRef])
+  @@index([userId, asset, network, account])
+  @@index([account, asset, network])
+}
+
+model OrderPaymentDetails {
+  id              String @id @default(cuid())
+  orderId         String @unique
+  order           Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  submittedById   String
+  submittedBy     User @relation(fields: [submittedById], references: [id], onDelete: Cascade)
+  method          PaymentMethod
+  accountHolder   String
+  bankName        String?
+  // AES-256-GCM ciphertext (v1.iv.tag.data), never plaintext. Cleared on redaction.
+  accountNumberEnc String?
+  ibanEnc         String?
+  accountMasked   String
+  currency        String @default("USD")
+  instructions    String?
+  confirmedByBuyerAt DateTime?
+  redactedAt      DateTime?
+  expiresAt       DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  @@index([submittedById])
+}
+
+model PayoutAddress {
+  id          String @id @default(cuid())
+  userId      String
+  user        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  network     Network
+  asset       AssetCode
+  address     String
+  label       String?
+  confirmedAt DateTime @default(now())
+  createdAt   DateTime @default(now())
+  @@unique([userId, network, asset, address])
+  @@index([userId, network, asset])
+}
+
+model Dispute {
+  id            String @id @default(cuid())
+  orderId       String
+  order         Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  openedById    String
+  openedBy      User @relation("DisputeOpener", fields: [openedById], references: [id])
+  reason        String
+  details       String?
+  status        DisputeStatus @default(OPEN)
+  resolution    String?
+  resolvedById  String?
+  resolvedBy    User? @relation("DisputeResolver", fields: [resolvedById], references: [id])
+  resolvedAt    DateTime?
+  // STRUCTURE ONLY snapshot (participant ids + discussion uuid + break-glass window).
+  // Message content is intentionally NOT copied here; see discussion.service.ts.
+  discussionMeta Json?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  @@index([orderId, status])
+  @@index([status, createdAt(sort: Desc)])
+}
+
+model EscrowDiscussion {
+  id              String @id @default(uuid())
+  orderId         String @unique
+  order           Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  buyerId         String
+  sellerId        String
+  createdAt       DateTime @default(now())
+  expiresAt       DateTime?
+  destroyedAt     DateTime?
+  breakGlassUntil DateTime?
+  @@index([buyerId])
+  @@index([sellerId])
+}
+
+model DiscussionAccessLog {
+  id            String @id @default(cuid())
+  discussionId  String
+  orderId       String
+  moderatorId   String
+  action        String
+  createdAt     DateTime @default(now())
+  @@index([orderId, createdAt])
+  @@index([moderatorId, createdAt])
+}
+
+model WebhookEvent {
+  id            String @id @default(cuid())
+  provider      String
+  eventId       String
+  network       Network?
+  topic         String?
+  rawPayload    Json
+  signatureVerified Boolean @default(false)
+  status        WebhookEventStatus @default(RECEIVED)
+  attempts      Int @default(0)
+  lastError     String?
+  receivedAt    DateTime @default(now())
+  processedAt   DateTime?
+  @@unique([provider, eventId])
+  @@index([status, receivedAt])
+}
+
+model BackgroundJob {
+  id            String @id @default(cuid())
+  type          String
+  payload       Json
+  status        JobStatus @default(PENDING)
+  attempts      Int @default(0)
+  maxAttempts   Int @default(5)
+  nextAttemptAt DateTime @default(now())
+  lastError     String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  @@index([status, nextAttemptAt])
+  @@index([type, status])
+}
+
+// ===================== Preload wallet accounts / withdrawals / auditable batching =====================
+enum WalletAccountStatus {
+  ACTIVE
+  SUSPENDED
+}
+enum WithdrawalStatus {
+  PENDING
+  BROADCAST
+  CONFIRMED
+  FAILED
+  REJECTED
+}
+enum BatchStatus {
+  OPEN
+  CLOSED
+  SETTLED
+}
+model WalletAccount {
+  id String @id @default(cuid())
+  userId String @unique
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  status WalletAccountStatus @default(ACTIVE)
+  version Int @default(0)
+  // Velocity controls: single-transaction cap + rolling 24h cap (BigInt-safe Decimal(36,18)).
+  dailyWithdrawn Decimal @db.Decimal(36,18) @default(0)
+  dailyWindowStart DateTime?
+  dailyLimit Decimal @db.Decimal(36,18) @default(10000)
+  txLimit Decimal @db.Decimal(36,18) @default(1000)
+  createdAt DateTime @default(now()) @updatedAt
+  updatedAt DateTime @updatedAt
+  withdrawals Withdrawal[]
+  @@index([status])
+}
+model Withdrawal {
+  id String @id @default(cuid())
+  userId String
+  walletAccountId String
+  walletAccount WalletAccount @relation(fields:[walletAccountId], references:[id], onDelete:Cascade)
+  network Network
+  asset AssetCode
+  amount Decimal @db.Decimal(36,18)
+  toAddress String
+  status WithdrawalStatus @default(PENDING)
+  idempotencyKey String @unique
+  ledgerRef String?
+  txHash String?
+  batchId String?
+  batch SettlementBatch? @relation(fields:[batchId], references:[id])
+  failureReason String?
+  // Claim-first broadcast state: set BEFORE any RPC send so a crash cannot re-broadcast.
+  broadcastClaimedAt DateTime?
+  broadcastAttempts Int @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([userId,status,createdAt(sort:Desc)])
+  @@index([network,asset,status])
+  @@index([batchId])
+  @@index([status,updatedAt])
+}
+model SettlementBatch {
+  id String @id @default(uuid())
+  network Network
+  asset AssetCode
+  status BatchStatus @default(OPEN)
+  totalAmount Decimal @db.Decimal(36,18) @default(0)
+  itemCount Int @default(0)
+  payoutTxHash String?
+  memo String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  withdrawals Withdrawal[]
+  @@index([network,asset,status])
+}
+
+// ===================== Custodial fixed-denomination pool =====================
+// Not a trustless mixer: the platform holds the shared hot-wallet keys.
+// Notes are spendable once (status + unique payout). Staff audit ciphertext
+// links a note to the depositing account; user APIs never return that link.
+enum DepositIntentKind {
+  TOPUP
+  ORDER
+  POOL
+}
+enum PoolNoteStatus {
+  UNSPENT
+  SPENT
+}
+enum PoolPayoutStatus {
+  QUEUED
+  BROADCAST
+  CONFIRMED
+  FAILED
+}
+model PoolBucket {
+  id        String   @id @default(cuid())
+  account   String   @unique
+  version   Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+model PoolNote {
+  id               String         @id @default(cuid())
+  userId           String
+  user             User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  network          Network
+  asset            AssetCode
+  denomination     Decimal        @db.Decimal(36, 18)
+  commitmentHash   String         @unique
+  status           PoolNoteStatus @default(UNSPENT)
+  depositIntentId  String?        @unique
+  payoutId         String?        @unique
+  payout           PoolPayout?    @relation(fields: [payoutId], references: [id])
+  auditEnc         String
+  createdAt        DateTime       @default(now())
+  spentAt          DateTime?
+  @@index([userId, status, network, asset])
+  @@index([network, asset, denomination, status])
+}
+model MixerBatch {
+  id           String      @id @default(uuid())
+  network      Network
+  asset        AssetCode
+  status       BatchStatus @default(OPEN)
+  totalAmount  Decimal     @db.Decimal(36, 18) @default(0)
+  itemCount    Int         @default(0)
+  shuffleSeed  String
+  memo         String?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  payouts      PoolPayout[]
+  @@index([network, asset, status])
+}
+model PoolPayout {
+  id             String           @id @default(cuid())
+  userId         String
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  network        Network
+  asset          AssetCode
+  denomination   Decimal          @db.Decimal(36, 18)
+  toAddress      String
+  status         PoolPayoutStatus @default(QUEUED)
+  requestKey     String
+  idempotencyKey String           @unique
+  txHash         String?
+  batchId        String?
+  batch          MixerBatch?      @relation(fields: [batchId], references: [id])
+  orderId        String?
+  failureReason  String?
+  queuedAt       DateTime         @default(now())
+  broadcastAt    DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  note           PoolNote?
+  @@index([userId, status, createdAt(sort: Desc)])
+  @@index([network, asset, status])
+  @@index([network, asset, status, queuedAt])
+  @@index([requestKey])
+  @@index([batchId])
+  @@index([orderId])
+}
+
+// Append-only structured audit trail for money movement and privileged actions.
+// Written inside the same DB transaction as the ledger entry / state change.
+// Durable signer idempotency outbox. One row per correlationId, claimed BEFORE
+// broadcast so a signer restart / concurrent retry can never double-pay.
+// status: CLAIMED (broadcast may be in flight; reclaimable after expiresAt),
+// COMPLETED (txHash final; replays return it), FAILED (no broadcast landed;
+// reclaimable). payloadHash binds the correlationId to one exact send.
+model SignerBroadcast {
+  correlationId String @id
+  payloadHash   String
+  network       Network
+  status        SignerBroadcastStatus @default(CLAIMED)
+  txHash        String?
+  attempts      Int @default(1)
+  lastError     String?
+  expiresAt     DateTime
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([status, expiresAt])
+}
+
+model AuditLog {
+  id            String     @id @default(cuid())
+  actorId       String?
+  actorRole     String?
+  action        String
+  entityType    String
+  entityId      String?
+  userId        String?
+  orderId       String?
+  ledgerEntryId String?
+  amount        Decimal?   @db.Decimal(36,18)
+  asset         AssetCode?
+  network       Network?
+  details       Json?
+  createdAt     DateTime   @default(now())
+  @@index([createdAt(sort: Desc)])
+  @@index([entityType, entityId, createdAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([orderId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+}
+

@@ -1,0 +1,340 @@
+# Secrets come from your shell / .env file - NEVER hardcode them here.
+# Generate strong values, e.g.:
+#   JWT_ACCESS_SECRET=$(openssl rand -hex 64)
+#   JWT_REFRESH_SECRET=$(openssl rand -hex 64)
+#   POSTGRES_PASSWORD=$(openssl rand -hex 32)
+# For local dev only you may copy .env.example to .env and fill it in;
+# docker-compose will load it automatically.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-marketplace}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (see header)}
+      POSTGRES_DB: ${POSTGRES_DB:-p2p_marketplace}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # DB is only reachable from the compose network by default. Uncomment
+    # the ports mapping below ONLY for local debugging.
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-marketplace} -d $${POSTGRES_DB:-p2p_marketplace}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    # Postgres needs a writable Unix-socket dir + a tmpfs for temp files even
+    # when the root filesystem is read-only.
+    tmpfs:
+      - /run/postgresql
+      - /tmp
+      - /var/run/postgresql
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Bind to loopback by default; put a reverse proxy / TLS terminator in front.
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOST: 0.0.0.0
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public&connection_limit=10&pool_timeout=20
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set (>=64 random chars)}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set (>=64 random chars)}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN must be set (comma-separated https origins)}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-200}
+      RATE_LIMIT_TIME_WINDOW: ${RATE_LIMIT_TIME_WINDOW:-1 minute}
+      RATE_LIMIT_AUTH_MAX: ${RATE_LIMIT_AUTH_MAX:-10}
+      RATE_LIMIT_AUTH_WINDOW: ${RATE_LIMIT_AUTH_WINDOW:-1 minute}
+      BODY_LIMIT: ${BODY_LIMIT:-65536}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      FRONTEND_URL: ${FRONTEND_URL:-https://localhost}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-P2P Marketplace <noreply@marketplace.local>}
+      SEED_ON_START: ${SEED_ON_START:-false}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
+      ENABLE_SWAGGER: ${ENABLE_SWAGGER:-false}
+      TOTP_ENC_KEY: ${TOTP_ENC_KEY:?TOTP_ENC_KEY must be set (64 hex chars)}
+      EMAIL_VERIFICATION_REQUIRED: ${EMAIL_VERIFICATION_REQUIRED:-true}
+      ESCROW_ENABLED: ${ESCROW_ENABLED:-true}
+      WALLET_MASTER_SECRET: ${WALLET_MASTER_SECRET:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
+      PAYMENT_DETAILS_ENC_KEY: ${PAYMENT_DETAILS_ENC_KEY:?PAYMENT_DETAILS_ENC_KEY must be set}
+      WEBHOOK_TOLERANCE_SEC: ${WEBHOOK_TOLERANCE_SEC:-300}
+      BTC_CONFIRMATIONS: ${BTC_CONFIRMATIONS:-3}
+      ETH_CONFIRMATIONS: ${ETH_CONFIRMATIONS:-12}
+      TRON_CONFIRMATIONS: ${TRON_CONFIRMATIONS:-19}
+      SOL_CONFIRMATIONS: ${SOL_CONFIRMATIONS:-32}
+      ESCROW_FEE_BPS: ${ESCROW_FEE_BPS:-100}
+      DEPOSIT_EXPIRY_MINUTES: ${DEPOSIT_EXPIRY_MINUTES:-1440}
+      FIAT_EXPIRY_MINUTES: ${FIAT_EXPIRY_MINUTES:-1440}
+      CHAIN_PROVIDER: ${CHAIN_PROVIDER:-real}
+      WALLET_MNEMONIC: ${WALLET_MNEMONIC:-}
+      SIGNER_ENABLED: ${SIGNER_ENABLED:-true}
+      SIGNER_URL: ${SIGNER_URL:-http://signer:8081}
+      SIGNER_SHARED_SECRET: ${SIGNER_SHARED_SECRET:?SIGNER_SHARED_SECRET must be set}
+      BTC_FEE_SAT_VBYTE: ${BTC_FEE_SAT_VBYTE:-10}
+      DEPOSIT_SCAN_INTERVAL_SEC: ${DEPOSIT_SCAN_INTERVAL_SEC:-30}
+      DEPOSIT_SCAN_BLOCKS: ${DEPOSIT_SCAN_BLOCKS:-2000}
+      ETH_RPC_URL: ${ETH_RPC_URL:-}
+      SEPOLIA_RPC_URL: ${SEPOLIA_RPC_URL:-}
+      BSC_RPC_URL: ${BSC_RPC_URL:-}
+      BTC_RPC_URL: ${BTC_RPC_URL:-}
+      ESPLORA_API_URL: ${ESPLORA_API_URL:-}
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      TRON_RPC_URL: ${TRON_RPC_URL:-}
+      XRP_RPC_URL: ${XRP_RPC_URL:-}
+      XMR_DAEMON_RPC_URL: ${XMR_DAEMON_RPC_URL:-}
+      XMR_WALLET_RPC_URL: ${XMR_WALLET_RPC_URL:-}
+      BTC_NETWORK: ${BTC_NETWORK:-testnet}
+      AUTO_RELEASE_DEFAULT: ${AUTO_RELEASE_DEFAULT:-true}
+      PLATFORM_FEE_ADDRESSES_JSON: ${PLATFORM_FEE_ADDRESSES_JSON:-{"SEPOLIA":"0x52908400098527886E0F7030069857D2E4169EE7"}}
+      MIXER_MIN_EPOCH_NOTES: ${MIXER_MIN_EPOCH_NOTES:-2}
+      MIXER_MIN_DELAY_SEC: ${MIXER_MIN_DELAY_SEC:-60}
+      ADDRESS_BLOCKLIST: ${ADDRESS_BLOCKLIST:-}
+      # Custody hardening controls (see src/config/env.ts)
+      RATE_LIMIT_MONEY_MAX: ${RATE_LIMIT_MONEY_MAX:-15}
+      RATE_LIMIT_MONEY_WINDOW: ${RATE_LIMIT_MONEY_WINDOW:-1 minute}
+      WITHDRAWAL_TX_LIMIT: ${WITHDRAWAL_TX_LIMIT:-1000}
+      WITHDRAWAL_DAILY_LIMIT: ${WITHDRAWAL_DAILY_LIMIT:-10000}
+      TOTP_STEP_UP_REQUIRED: ${TOTP_STEP_UP_REQUIRED:-true}
+      AUTO_RELEASE_INTERVAL_SEC: ${AUTO_RELEASE_INTERVAL_SEC:-30}
+      RECONCILE_INTERVAL_SEC: ${RECONCILE_INTERVAL_SEC:-300}
+      RECONCILE_STUCK_MINUTES: ${RECONCILE_STUCK_MINUTES:-5}
+      # Multi-instance: Redis (rate-limit store, discussion, BullMQ transport) + worker role split.
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      DISCUSSION_STORE: ${DISCUSSION_STORE:-redis}
+      DISCUSSION_TTL_SEC: ${DISCUSSION_TTL_SEC:-604800}
+      PROCESS_ROLE: ${PROCESS_ROLE:-api}
+      JOB_QUEUE: ${JOB_QUEUE:-bullmq}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      TOTP_STEP_UP_ON_RELEASE: ${TOTP_STEP_UP_ON_RELEASE:-true}
+      EVM_MAX_FEE_GWEI: ${EVM_MAX_FEE_GWEI:-0}
+      EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
+      EVM_GAS_BUFFER_PCT: ${EVM_GAS_BUFFER_PCT:-20}
+      BTC_MAX_FEE_SAT_VBYTE: ${BTC_MAX_FEE_SAT_VBYTE:-0}
+    depends_on:
+      signer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+
+  # Same image as API; different entrypoint. Keys only in this process. No host ports.
+  signer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    entrypoint: ["dumb-init", "--"]
+    command: ["node", "dist/signer/server.js"]
+    environment:
+      NODE_ENV: production
+      SIGNER_HOST: 0.0.0.0
+      SIGNER_PORT: 8081
+      SIGNER_SHARED_SECRET: ${SIGNER_SHARED_SECRET:?SIGNER_SHARED_SECRET must be set}
+      SIGNER_MAX_SEND_AMOUNT: ${SIGNER_MAX_SEND_AMOUNT:-100000}
+      WALLET_MASTER_SECRET: ${WALLET_MASTER_SECRET:?WALLET_MASTER_SECRET must be set on signer}
+      WALLET_MNEMONIC: ${WALLET_MNEMONIC:-}
+      BTC_NETWORK: ${BTC_NETWORK:-testnet}
+      BTC_FEE_SAT_VBYTE: ${BTC_FEE_SAT_VBYTE:-10}
+      ESPLORA_API_URL: ${ESPLORA_API_URL:-}
+      SEPOLIA_RPC_URL: ${SEPOLIA_RPC_URL:-}
+      ETH_RPC_URL: ${ETH_RPC_URL:-}
+      BSC_RPC_URL: ${BSC_RPC_URL:-}
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      XRP_RPC_URL: ${XRP_RPC_URL:-}
+      TRON_RPC_URL: ${TRON_RPC_URL:-}
+      BTC_RPC_URL: ${BTC_RPC_URL:-}
+      XMR_WALLET_RPC_URL: ${XMR_WALLET_RPC_URL:-}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      TOTP_ENC_KEY: ${TOTP_ENC_KEY:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      PAYMENT_DETAILS_ENC_KEY: ${PAYMENT_DETAILS_ENC_KEY:-}
+      ESCROW_ENABLED: "true"
+      SIGNER_ENABLED: "true"
+      SIGNER_URL: ${SIGNER_URL:-http://signer:8081}
+      CHAIN_PROVIDER: real
+      EVM_MAX_FEE_GWEI: ${EVM_MAX_FEE_GWEI:-0}
+      EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
+      EVM_GAS_BUFFER_PCT: ${EVM_GAS_BUFFER_PCT:-20}
+      BTC_MAX_FEE_SAT_VBYTE: ${BTC_MAX_FEE_SAT_VBYTE:-0}
+    # NO ports published
+    healthcheck:
+      disable: true
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Dedicated job worker: same image, PROCESS_ROLE=worker entrypoint (dist/worker.js).
+  # Consumes BullMQ queues + DB BackgroundJob polling, periodic reconcile/auto-release,
+  # and the deposit watcher scan. Scale with: docker compose up -d --scale worker=2
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Image entrypoint waits for DB + applies migrations (idempotent), then execs the worker.
+    command: ["node", "dist/worker.js"]
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PROCESS_ROLE: worker
+      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public&connection_limit=10&pool_timeout=20
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set (>=64 random chars)}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set (>=64 random chars)}
+      CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN must be set (comma-separated https origins)}
+      TOTP_ENC_KEY: ${TOTP_ENC_KEY:?TOTP_ENC_KEY must be set (64 hex chars)}
+      ESCROW_ENABLED: ${ESCROW_ENABLED:-true}
+      WALLET_MASTER_SECRET: ${WALLET_MASTER_SECRET:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
+      PAYMENT_DETAILS_ENC_KEY: ${PAYMENT_DETAILS_ENC_KEY:?PAYMENT_DETAILS_ENC_KEY must be set}
+      ESCROW_FEE_BPS: ${ESCROW_FEE_BPS:-100}
+      CHAIN_PROVIDER: ${CHAIN_PROVIDER:-real}
+      SIGNER_ENABLED: ${SIGNER_ENABLED:-true}
+      SIGNER_URL: ${SIGNER_URL:-http://signer:8081}
+      SIGNER_SHARED_SECRET: ${SIGNER_SHARED_SECRET:?SIGNER_SHARED_SECRET must be set}
+      BTC_FEE_SAT_VBYTE: ${BTC_FEE_SAT_VBYTE:-10}
+      DEPOSIT_SCAN_INTERVAL_SEC: ${DEPOSIT_SCAN_INTERVAL_SEC:-30}
+      DEPOSIT_SCAN_BLOCKS: ${DEPOSIT_SCAN_BLOCKS:-2000}
+      ETH_RPC_URL: ${ETH_RPC_URL:-}
+      SEPOLIA_RPC_URL: ${SEPOLIA_RPC_URL:-}
+      BSC_RPC_URL: ${BSC_RPC_URL:-}
+      BTC_RPC_URL: ${BTC_RPC_URL:-}
+      ESPLORA_API_URL: ${ESPLORA_API_URL:-}
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      TRON_RPC_URL: ${TRON_RPC_URL:-}
+      XRP_RPC_URL: ${XRP_RPC_URL:-}
+      XMR_WALLET_RPC_URL: ${XMR_WALLET_RPC_URL:-}
+      BTC_NETWORK: ${BTC_NETWORK:-testnet}
+      PLATFORM_FEE_ADDRESSES_JSON: ${PLATFORM_FEE_ADDRESSES_JSON:-{"SEPOLIA":"0x52908400098527886E0F7030069857D2E4169EE7"}}
+      MIXER_MIN_EPOCH_NOTES: ${MIXER_MIN_EPOCH_NOTES:-2}
+      MIXER_MIN_DELAY_SEC: ${MIXER_MIN_DELAY_SEC:-60}
+      ADDRESS_BLOCKLIST: ${ADDRESS_BLOCKLIST:-}
+      RATE_LIMIT_MONEY_MAX: ${RATE_LIMIT_MONEY_MAX:-15}
+      RATE_LIMIT_MONEY_WINDOW: ${RATE_LIMIT_MONEY_WINDOW:-1 minute}
+      WITHDRAWAL_TX_LIMIT: ${WITHDRAWAL_TX_LIMIT:-1000}
+      WITHDRAWAL_DAILY_LIMIT: ${WITHDRAWAL_DAILY_LIMIT:-10000}
+      TOTP_STEP_UP_REQUIRED: ${TOTP_STEP_UP_REQUIRED:-true}
+      TOTP_STEP_UP_ON_RELEASE: ${TOTP_STEP_UP_ON_RELEASE:-true}
+      AUTO_RELEASE_INTERVAL_SEC: ${AUTO_RELEASE_INTERVAL_SEC:-30}
+      AUTO_RELEASE_DEFAULT: ${AUTO_RELEASE_DEFAULT:-true}
+      FIAT_EXPIRY_MINUTES: ${FIAT_EXPIRY_MINUTES:-1440}
+      DEPOSIT_EXPIRY_MINUTES: ${DEPOSIT_EXPIRY_MINUTES:-1440}
+      RECONCILE_INTERVAL_SEC: ${RECONCILE_INTERVAL_SEC:-300}
+      RECONCILE_STUCK_MINUTES: ${RECONCILE_STUCK_MINUTES:-5}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      DISCUSSION_STORE: ${DISCUSSION_STORE:-redis}
+      DISCUSSION_TTL_SEC: ${DISCUSSION_TTL_SEC:-604800}
+      JOB_QUEUE: ${JOB_QUEUE:-bullmq}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      EVM_MAX_FEE_GWEI: ${EVM_MAX_FEE_GWEI:-0}
+      EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
+      EVM_GAS_BUFFER_PCT: ${EVM_GAS_BUFFER_PCT:-20}
+      BTC_MAX_FEE_SAT_VBYTE: ${BTC_MAX_FEE_SAT_VBYTE:-0}
+    depends_on:
+      signer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      disable: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Dev-only service: full toolchain (node, npm, prisma CLI, tsx) from the
+  # builder image. Used by the devcontainer and by `docker compose run --rm dev ...`
+  # for typecheck/test/lint. Never deployed. Source is bind-mounted; deps live
+  # in the container's node_modules volume so nothing is installed on the host.
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    profiles: ["dev"]
+    working_dir: /workspaces/p2p-marketplace-api
+    volumes:
+      - .:/workspaces/p2p-marketplace-api
+      - dev_node_modules:/workspaces/p2p-marketplace-api/node_modules
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+    command: ["sleep", "infinity"]
+volumes:
+  postgres_data:
+  redis_data:
+  dev_node_modules:
