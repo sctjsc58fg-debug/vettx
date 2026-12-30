@@ -1,0 +1,1 @@
+SELECT 'neg_ledger',count(*) FROM "EscrowLedgerEntry" WHERE amount<0 UNION ALL SELECT 'dup_idem',count(*) FROM (SELECT "idempotencyKey" FROM "EscrowLedgerEntry" GROUP BY 1 HAVING count(*)>1) s UNION ALL SELECT 'webhook_processed',count(*) FROM "WebhookEvent" WHERE status='PROCESSED' UNION ALL SELECT 'poolnotes',count(*) FROM "PoolNote";

@@ -1,0 +1,1 @@
+INSERT INTO "Category" (id,name,slug,"createdAt","updatedAt") VALUES ('cmtestcat000000000000001','TestCat','testcat',now(),now()) ON CONFLICT (slug) DO NOTHING; SELECT id,slug FROM "Category";

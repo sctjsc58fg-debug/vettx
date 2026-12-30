@@ -2,6 +2,7 @@
 import { createPublicClient, http, type Address } from 'viem';
 import { sepolia, mainnet, bsc } from 'viem/chains';
 import { Network, AssetCode } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { rpcUrlFor } from '../config/networks.js';
 import { env } from '../config/env.js';
 
@@ -88,6 +89,90 @@ export function btcOutputsFromEsploraTx(tx: any, expectedToAddress?: string): { 
   const total = outputs.reduce((acc: bigint, o: TxOutput) => acc + parseDecimalBigIntLocal(o.amount), 0n);
   return { receivedAmount: total !== 0n ? scaleDown(total, 18) : '0', toAddress: first?.toAddress ?? '', outputs, inputs };
 }
+/**
+ * Pure Solana (jsonParsed getTransaction) transfer parsing, unit-testable
+ * without RPC. Collects EVERY system transfer (top-level + CPI inner) as
+ * per-destination outputs and per-source inputs, in instruction order.
+ * Amounts are SOL decimal strings (lamports / 1e9). Zero-lamport and
+ * malformed entries are skipped so they can never inflate a credit.
+ */
+export function solanaTransfersFromParsedTx(tx: any): { outputs: TxOutput[]; inputs: TxInput[] } {
+  const outputs: TxOutput[] = []; const inputs: TxInput[] = [];
+  const visit = (ixs: any[]) => {
+    for (const ix of ixs ?? []) {
+      if (ix?.program !== 'system' || ix?.parsed?.type !== 'transfer') continue;
+      const info = ix.parsed.info ?? {};
+      const destination = info.destination ? String(info.destination) : '';
+      const source = info.source ? String(info.source) : '';
+      let lamports = 0n;
+      try { lamports = BigInt(info.lamports ?? 0); } catch { continue; }
+      if (lamports <= 0n || !destination) continue;
+      const amount = scaleDown(lamports, 9);
+      outputs.push({ toAddress: destination, amount });
+      if (source) inputs.push({ fromAddress: source, amount });
+    }
+  };
+  visit(tx?.transaction?.message?.instructions ?? []);
+  for (const g of tx?.meta?.innerInstructions ?? []) visit(g?.instructions ?? []);
+  return { outputs, inputs };
+}
+const TRON_B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+/** Base58-encode raw bytes (Tron hex 0x41||addr -> T...), checksum NOT included. */
+export function tronBase58Encode(bytes: Buffer): string {
+  let zeros = 0; while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
+  let n = bytes.length ? BigInt('0x' + bytes.toString('hex')) : 0n;
+  let out = '';
+  while (n > 0n) { out = TRON_B58_ALPHABET[Number(n % 58n)] + out; n /= 58n; }
+  return TRON_B58_ALPHABET.charAt(0).repeat(zeros) + out;
+}
+/** Base58Check payload (21-byte 0x41||hash) -> T... address, with 4-byte checksum. */
+function tronBase58Check(payload: Buffer): string {
+  const c1 = createHash('sha256').update(payload).digest();
+  const c2 = createHash('sha256').update(c1).digest();
+  return tronBase58Encode(Buffer.concat([payload, c2.subarray(0, 4)]));
+}
+/**
+ * Normalize a Tron address in any form the node returns (41-prefixed hex,
+ * bare 20-byte hex, or already base58 T...) to canonical base58check.
+ * This makes hex<->base58 comparisons exact before any credit decision.
+ */
+export function normalizeTronAddress(addr: string): string {
+  const a = String(addr ?? '').trim();
+  if (!a) return '';
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return a;
+  const hex = a.replace(/^0x/i, '');
+  if (/^[0-9a-fA-F]{42}$/.test(hex)) return tronBase58Check(Buffer.from(hex.toLowerCase(), 'hex'));
+  if (/^[0-9a-fA-F]{40}$/.test(hex)) return tronBase58Check(Buffer.concat([Buffer.from([0x41]), Buffer.from(hex.toLowerCase(), 'hex')]));
+  return a;
+}
+/**
+ * Pure Tron (gettransactionbyid) transfer parsing, unit-testable without RPC.
+ * Collects EVERY TransferContract in raw_data.contract[] as a per-destination
+ * output + per-source input (sun -> TRX decimal). A non-TransferContract
+ * entry means the tx also moved assets through a contract (TRC-20/trigger):
+ * fail closed rather than guessing native amounts from a mixed tx.
+ * Zero-amount entries are skipped so they can never inflate a credit.
+ */
+export function tronTransfersFromTx(tx: any): { outputs: TxOutput[]; inputs: TxInput[] } {
+  const outputs: TxOutput[] = []; const inputs: TxInput[] = [];
+  for (const entry of tx?.raw_data?.contract ?? []) {
+    const type = String(entry?.type ?? '');
+    if (type && type !== 'TransferContract') {
+      throw new Error('UNSUPPORTED: TRON verification supports native TRX only; got contract type ' + type);
+    }
+    const value = entry?.parameter?.value ?? {};
+    let sun = 0n;
+    try { sun = BigInt(value.amount ?? 0); } catch { continue; }
+    if (sun <= 0n) continue;
+    const toAddress = normalizeTronAddress(String(value.to_address ?? ''));
+    if (!toAddress) continue;
+    const amount = scaleDown(sun, 6);
+    outputs.push({ toAddress, amount });
+    const fromAddress = normalizeTronAddress(String(value.owner_address ?? ''));
+    if (fromAddress) inputs.push({ fromAddress, amount });
+  }
+  return { outputs, inputs };
+}
 function scaleDown(raw: bigint, decimals: number): string {
   const neg = raw < 0n; const a = neg ? -raw : raw; const base = 10n ** BigInt(decimals);
   const w = a / base; const f = (a % base).toString().padStart(decimals, '0').replace(/0+$/, '');
@@ -102,11 +187,11 @@ async function fetchJson(url: string, body: unknown): Promise<any> {
 export class ChainService {
   async verifyTx(network: Network, txHash: string, expectedAsset?: AssetCode, expectedToAddress?: string): Promise<VerifiedTx> {
     if (network === Network.SEPOLIA || network === Network.ETHEREUM || network === Network.BSC) return this.verifyEvm(network, txHash, expectedAsset);
-    if (network === Network.SOLANA || network === Network.SOLANA_DEVNET) return this.verifySolana(network, txHash);
+    if (network === Network.SOLANA || network === Network.SOLANA_DEVNET) return this.verifySolana(network, txHash, expectedToAddress);
     if (network === Network.BITCOIN) return this.verifyBtc(txHash, expectedToAddress);
     if (network === Network.XRP) return this.verifyXrp(txHash);
     if (network === Network.MONERO) return this.verifyXmr(txHash);
-    if (network === Network.TRON) return this.verifyTron(txHash);
+    if (network === Network.TRON) return this.verifyTron(txHash, expectedToAddress);
     throw new Error('Unsupported network for verification: ' + network);
   }
   private async verifyEvm(network: Network, txHash: string, expectedAsset?: AssetCode): Promise<VerifiedTx> {
@@ -125,7 +210,7 @@ export class ChainService {
     if (!tx.to || tx.value <= 0n) throw new Error('EVM transaction must be a successful native-coin transfer to an address');
     return { receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress: tx.to, asset: nativeAsset, fromAddress: tx.from };
   }
-  private async verifySolana(network: Network, txHash: string): Promise<VerifiedTx> {
+  private async verifySolana(network: Network, txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = rpcUrlFor(network); if (!rpc) throw new Error('Solana RPC not configured');
     const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getTransaction', params: [txHash, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }] });
     const tx = res?.result; if (!tx) throw new Error('Solana tx not found');
@@ -136,23 +221,32 @@ export class ChainService {
     const slotRes = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSlot' });
     const slot = Number(slotRes?.result ?? tx.slot ?? 0);
     const confirms = Math.max(0, slot - Number(tx.slot ?? slot) + 1);
-    // Sum EVERY system transfer (top-level and CPI inner instructions):
-    // a tx may pay the deposit address in more than one instruction, and
-    // the old last-instruction-wins loop both under- and mis-attributed.
-    let lamports = 0n; let to = '';
-    const visit = (ixs: any[]) => {
-      for (const ix of ixs ?? []) {
-        if (ix?.program === 'system' && ix?.parsed?.type === 'transfer') {
-          const amt = BigInt(ix.parsed.info.lamports ?? 0);
-          if (!to && amt > 0n) to = String(ix.parsed.info.destination ?? '');
-          lamports += amt;
-        }
-      }
-    };
-    visit(tx.transaction?.message?.instructions ?? []);
-    visit(tx.meta?.innerInstructions?.flatMap((g: any) => g.instructions ?? []) ?? []);
-    if (lamports > 0n) return { receivedAmount: scaleDown(lamports, 9), confirmations: confirms, toAddress: to, asset: AssetCode.SOL };
-    throw new Error('No SOL transfer in tx (SPL token verification requires mint config)');
+    // Per-destination outputs/inputs (top-level AND CPI inner instructions).
+    // NEVER sum across destinations: a tx paying the pool hot wallet a dust
+    // amount first and the rest elsewhere must credit ONLY what landed on
+    // the credited address. Populating outputs/inputs lets creditTopUp /
+    // processVerifiedDeposit run netToAddress against the expected address
+    // (paid out minus spent out of it), exactly like the BTC verifier.
+    const { outputs, inputs } = solanaTransfersFromParsedTx(tx);
+    if (!outputs.length) throw new Error('No SOL transfer in tx (SPL token verification requires mint config)');
+    if (expectedToAddress) {
+      const expected = expectedToAddress.toLowerCase();
+      const paid = outputs.filter((o) => o.toAddress.toLowerCase() === expected).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
+      if (paid <= 0n) throw new Error('Solana tx has no transfer paying expected deposit address ' + expectedToAddress);
+      const spent = inputs.filter((i) => i.fromAddress.toLowerCase() === expected).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
+      const first = outputs.find((o) => o.toAddress.toLowerCase() === expected);
+      // paid/spent are 18-decimal-scaled (parseDecimalBigIntLocal), so scale back at 18.
+      return { receivedAmount: scaleDown(paid - spent, 18), confirmations: confirms, toAddress: first?.toAddress ?? expectedToAddress, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+    }
+    // No expected address (legacy claim path): toAddress stays the FIRST
+    // destination for owner lookup, but receivedAmount is NO LONGER the
+    // cross-destination sum — it is exactly what paid that first address.
+    // Credit paths re-derive the net figure per expected address from
+    // outputs/inputs anyway; this keeps every other consumer honest too.
+    const to = outputs[0]!.toAddress;
+    const paidFirst = outputs.filter((o) => o.toAddress.toLowerCase() === to.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
+    const spentFirst = inputs.filter((i) => i.fromAddress.toLowerCase() === to.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
+    return { receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: confirms, toAddress: to, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
   }
   private async verifyBtc(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = (process.env.BTC_RPC_URL || rpcUrlFor(Network.BITCOIN) || '').replace(/\/$/, '') || undefined;
@@ -238,7 +332,7 @@ export class ChainService {
       outputs: [{ toAddress: String(t.address ?? ''), amount: scaleDown(BigInt(t.amount ?? 0), 12) }],
     };
   }
-  private async verifyTron(txHash: string): Promise<VerifiedTx> {
+  private async verifyTron(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = rpcUrlFor(Network.TRON); if (!rpc) throw new Error('TRON RPC not configured');
     const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'gettransactionbyid', params: [txHash] });
     const tx = res?.result ?? res; if (!tx?.txID) throw new Error('TRON tx not found');
@@ -250,16 +344,34 @@ export class ChainService {
     const contractRet = String(info?.contractRet ?? '');
     if (contractRet !== 'SUCCESS') throw new Error('TRON tx did not succeed (contractRet=' + (contractRet || 'unknown') + '); refusing to credit');
     const nowRes = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getnowblock', params: {} }).catch(() => null);
-    const tipNum = Number(nowRes?.block_header?.raw_data?.number ?? 0); const txNum = Number(tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0); const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
-    const contractEntry = tx.raw_data?.contract?.[0] ?? {};
-    // Native TRX only: TransferContract. TRC-20 token transfers are
-    // TriggerSmartContract and are NOT verified here (fail-closed UNSUPPORTED).
-    if (contractEntry.type && contractEntry.type !== 'TransferContract') {
-      throw new Error('UNSUPPORTED: TRON verification supports native TRX only; got contract type ' + String(contractEntry.type));
+    const tipNum = Number((nowRes?.result ?? nowRes)?.block_header?.raw_data?.number ?? 0); const txNum = Number(tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0); const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
+    // Per-destination outputs for EVERY contract in the tx — never just
+    // contract[0]. A multi-transfer Tron tx paying the pool/dust first and
+    // the rest elsewhere must credit ONLY what landed on the credited
+    // address; populating outputs/inputs lets creditTopUp /
+    // processVerifiedDeposit run netToAddress against the expected address,
+    // exactly like the BTC/Solana verifiers. Non-TransferContract (mixed
+    // TRC-20) txs fail closed inside the parser.
+    const { outputs, inputs } = tronTransfersFromTx(tx);
+    if (!outputs.length) throw new Error('No TRX TransferContract in tx (TRC-20/other contracts unsupported)');
+    if (expectedToAddress) {
+      const expected = normalizeTronAddress(expectedToAddress);
+      const paid = outputs.filter((o) => o.toAddress.toLowerCase() === expected.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
+      if (paid <= 0n) throw new Error('TRON tx has no transfer paying expected deposit address ' + expectedToAddress);
+      const spent = inputs.filter((i) => i.fromAddress.toLowerCase() === expected.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
+      const first = outputs.find((o) => o.toAddress.toLowerCase() === expected.toLowerCase());
+      // paid/spent are 18-decimal-scaled (parseDecimalBigIntLocal), so scale back at 18.
+      return { receivedAmount: scaleDown(paid - spent, 18), confirmations: tip, toAddress: first?.toAddress ?? expected, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
     }
-    const contract = contractEntry.parameter?.value ?? {};
-    const sun = BigInt(contract.amount ?? 0);
-    return { receivedAmount: scaleDown(sun, 6), confirmations: tip, toAddress: String(contract.to_address ?? ''), asset: AssetCode.TRX };
+    // No expected address (legacy claim path): toAddress stays the FIRST
+    // destination for owner lookup, but receivedAmount is NO LONGER the
+    // cross-contract sum — it is exactly what paid that first address.
+    // Credit paths re-derive the net figure per expected address from
+    // outputs/inputs anyway; this keeps every other consumer honest too.
+    const to = outputs[0]!.toAddress;
+    const paidFirst = outputs.filter((o) => o.toAddress.toLowerCase() === to.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
+    const spentFirst = inputs.filter((i) => i.fromAddress.toLowerCase() === to.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
+    return { receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: tip, toAddress: to, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
   }
 }
 export const chainService = new ChainService();

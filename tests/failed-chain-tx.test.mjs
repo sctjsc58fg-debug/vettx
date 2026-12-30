@@ -15,10 +15,13 @@ import { readFileSync } from 'node:fs';
 const chainSrc = readFileSync(new URL('../src/services/chain.service.ts', import.meta.url), 'utf8');
 const watcherSrc = readFileSync(new URL('../src/services/watcher.service.ts', import.meta.url), 'utf8');
 
-test('Solana verifier rejects meta.err and sums every transfer', () => {
+test('Solana verifier rejects meta.err and parses per-destination transfers', () => {
   assert.match(chainSrc, /if \(tx\.meta\?\.err != null\) throw/);
-  assert.match(chainSrc, /innerInstructions/);
-  assert.match(chainSrc, /lamports \+= amt/);
+  assert.match(chainSrc, /solanaTransfersFromParsedTx/);
+  // every transfer incl. CPI inners is parsed, but NEVER summed across
+  // destinations (the multi-destination over-credit): see
+  // tests/solana-multi-destination.test.mjs
+  assert.ok(!/lamports \+= amt/.test(chainSrc), 'cross-destination lamport summing must stay removed');
 });
 
 test('XRP verifier requires tesSUCCESS and credits only DeliveredAmount', () => {

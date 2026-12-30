@@ -13,3 +13,20 @@ export function bigintToDecimalString(v: bigint): string {
 export function meetsExpected(received: string, expected: string): boolean { return parseDecimalToBigInt(received) >= parseDecimalToBigInt(expected); }
 export function isBelow(received: string, expected: string): boolean { return parseDecimalToBigInt(received) < parseDecimalToBigInt(expected); }
 export function feeAmount(amount: string, bps: number): string { if(bps<=0) return '0'; const a=parseDecimalToBigInt(amount); return bigintToDecimalString((a*BigInt(bps))/10000n); }
+/**
+ * Platform fee on a successful order: tiered 1%-2% by order fiat value.
+ *   fiat value < $100        -> 2.00% (200 bps)
+ *   $100 <= fiat value < $1000 -> 1.50% (150 bps)
+ *   fiat value >= $1000      -> 1.00% (100 bps)
+ * When no fiat value is available (no price snapshot) the gross crypto
+ * amount itself is the tier basis (documented fallback).
+ */
+export function platformFeeTierBps(fiatValue: string): number {
+  const v = parseDecimalToBigInt(fiatValue);
+  if (v < 100n * SCALE) return 200;
+  if (v < 1000n * SCALE) return 150;
+  return 100;
+}
+export function tieredFeeAmount(grossCryptoAmount: string, fiatValue: string | null | undefined): string {
+  return feeAmount(grossCryptoAmount, platformFeeTierBps(fiatValue ?? grossCryptoAmount));
+}

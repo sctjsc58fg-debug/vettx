@@ -72,9 +72,11 @@ test('compose defaults auto-release OFF', () => {
   assert.ok(compose.includes('AUTO_RELEASE_DEFAULT:-false'));
 });
 
-test('markFiatSent arms auto-release only with coverage + proof', () => {
-  assert.ok(escrow.includes('const armAuto = autoArmed && covers && hasProof'));
-  assert.ok(escrow.includes('no fiat proof hash; seller confirmation or dispute required'));
+test('auto-release disabled: release only on seller fiat-receipt confirmation', () => {
+  assert.ok(!escrow.includes('const armAuto'), 'markFiatSent must never arm a release timer');
+  assert.ok(escrow.includes('autoReleaseAt:null'));
+  assert.ok(escrow.includes('auto-release disabled: escrow releases only when the seller confirms receipt of the fiat'));
+  assert.ok(!escrow.includes("action: 'AUTO_RELEASE_ESCROW'"), 'no timed auto-release claim may remain');
 });
 
 test('handleReorg re-reads the chain; sweep exists', () => {

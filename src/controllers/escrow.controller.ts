@@ -18,6 +18,7 @@ export class EscrowController {
   markFiatSent = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.markFiatSent(req.params.id, req.user as never, req.body); return res.send({success:true,data:r}); };
   confirmFiat = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.confirmFiatReceived(req.params.id, req.user as never, req.body); return res.send({success:true,data:r}); };
   dispute = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.openDispute(req.params.id, req.user as never, req.body); return res.status(201).send({success:true,data:r}); };
+  disputeProof = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.submitDisputeProof(req.params.id, req.user as never, req.body); return res.send({success:true,data:r}); };
   resolveDispute = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.resolveDispute(req.params.id, req.user as never, req.body); return res.send({success:true,data:r}); };
   cancel = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.cancelOrder(req.params.id, req.user as never); return res.send({success:true,data:r}); };
   discussionCreate = async(req:Req,res:FastifyReply)=>{ const r=await this.discussion.ensureForOrder(req.params.id, req.user as never); return res.status(201).send({success:true,data:r}); };

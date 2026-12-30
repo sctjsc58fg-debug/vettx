@@ -9,8 +9,11 @@
 //    earliest open intent is economically identical and deterministic; the txHash is
 //    unique per intent (DepositIntent @@unique(network,txHash) + ledger idempotency),
 //    so a single deposit can never credit two intents.
-// 3) Pool (mixer) deposits to the shared pool address match exact fixed denominations
-//    FIFO among that denomination's open pool intents — again fungible by design.
+// 3) Pool (mixer) deposits to the shared pool address match each intent's
+//    UNIQUE tagged exact amount (denomination + micro-offset assigned at
+//    intent creation). FIFO-by-denomination among strangers is NOT safe:
+//    opening an intent is free, so the earliest open intent for a
+//    denomination must never collect another depositor's payment.
 import { parseDecimalToBigInt } from './money.js';
 
 export const AMOUNT_TIERS = ['10', '100', '1000'] as const;
@@ -21,7 +24,7 @@ export function amountsEqual(a: string, b: string): boolean { try { return parse
 
 export function matchIncoming(intents: OpenIntentLike[], args: { network: string; asset: string; receivedAmount: string; toAddress: string; addressOwnerUserId: string; intendedOrderId?: string|null }): OpenIntentLike | null {
   const now = Date.now();
-  // addressOwnerUserId '' = shared-address (pool) mode: match across users FIFO by exact amount; caller guarantees destination is the shared pool wallet.
+  // addressOwnerUserId '' = shared-address (pool) mode: match across users by exact amount (unique per intent via tagged offsets); caller guarantees destination is the shared pool wallet.
   const open = intents.filter((i) => (!args.addressOwnerUserId || i.userId === args.addressOwnerUserId) && i.network === args.network && i.asset === args.asset && (i.status === 'PENDING' || i.status === 'CONFIRMING') && (!i.expiresAt || new Date(i.expiresAt as any).getTime() > now));
   // 0) EXPLICIT order intent: only an intent the caller bound to a specific
   // order (created by setupOrder for that order, or a webhook/job payload

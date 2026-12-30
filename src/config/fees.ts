@@ -5,8 +5,9 @@ import { isNativeAsset } from './networks.js';
 import { ValidationError } from '../utils/errors.js';
 
 /**
- * Platform profit (Part: fee). The escrow fee is 1% by default and hard-capped at 2%
- * (ESCROW_FEE_BPS validated 100..200 in env.ts). It is deducted once at release and
+ * Platform profit (Part: fee). The escrow fee is tiered 1%-2% by order fiat
+ * value (see platformFeeTierBps in utils/money.ts; ESCROW_FEE_BPS is retained
+ * only for back-compat validation). It is deducted once at release and
  * broadcast on-chain to the hardcoded platform fee wallet for the escrow network.
  *
  * Profit wallets are configured ONCE via PLATFORM_FEE_ADDRESSES_JSON

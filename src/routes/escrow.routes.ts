@@ -7,7 +7,7 @@ import { jobService } from '../services/job.service.js';
 import { verifyWebhookSignature } from '../utils/cryptoField.js';
 import { z } from 'zod'; import { Network, AssetCode, Role } from '@prisma/client';
 import { paginationSchema } from '../utils/pagination.js';
-import { topUpSchema, claimDepositSchema, withdrawalSchema, batchSchema, depositAddressSchema, payoutAddressSchema, paymentDetailsSchema, fiatSentSchema, confirmFiatSchema, disputeSchema, resolveDisputeSchema, discussionPostSchema } from '../validators/escrow.js';
+import { topUpSchema, claimDepositSchema, withdrawalSchema, batchSchema, depositAddressSchema, payoutAddressSchema, paymentDetailsSchema, fiatSentSchema, confirmFiatSchema, disputeSchema, disputeProofSchema, resolveDisputeSchema, discussionPostSchema } from '../validators/escrow.js';
 import { poolDepositIntentSchema, poolFundSchema, poolWithdrawSchema, poolSettleSchema } from '../validators/pool.js';
 
 const escrowRate={config:{rateLimit:{max:60,timeWindow:'1 minute',keyGenerator:(r:{ip:string})=>r.ip}}};
@@ -32,6 +32,7 @@ export async function escrowRoutes(app:FastifyInstance):Promise<void> {
   app.post('/orders/:id/fiat-sent',{preHandler:[authenticate,validate(fiatSentSchema)],...moneyRate}, async(req,res)=>c.markFiatSent(req as never,res as never));
   app.post('/orders/:id/confirm-fiat',{preHandler:[authenticate,validate(confirmFiatSchema)],...moneyRate}, async(req,res)=>c.confirmFiat(req as never,res as never));
   app.post('/orders/:id/disputes',{preHandler:[authenticate,...( [] as never[]),validate(disputeSchema)],...escrowRate}, async(req,res)=>c.dispute(req as never,res as never));
+  app.post('/orders/:id/dispute-proof',{preHandler:[authenticate,validate(disputeProofSchema)],...escrowRate}, async(req,res)=>c.disputeProof(req as never,res as never));
   app.post('/disputes/:id/resolve',{preHandler:[authenticate,requireRoles(Role.MODERATOR,Role.ADMIN),validate(resolveDisputeSchema)],...moneyRate}, async(req,res)=>c.resolveDispute(req as never,res as never));
   app.post('/orders/:id/cancel',{preHandler:[authenticate]}, async(req,res)=>c.cancel(req as never,res as never));
   app.post('/orders/:id/discussion',{preHandler:[authenticate]}, async(req,res)=>c.discussionCreate(req as never,res as never));

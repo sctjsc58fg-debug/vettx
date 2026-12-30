@@ -155,7 +155,7 @@ export async function xrpSend(args: {
   amount: string;
 }): Promise<string> {
   assertPositive(args.amount);
-  const rpc = rpcUrlFor(Network.XRP) ?? 'https://s.altnet.rippletest.net:51234';
+  const rpc = process.env.XRP_WS_URL || rpcUrlFor(Network.XRP) || 'wss://s1.ripple.com';
   const { Client, Wallet } = await import('xrpl');
   const wallet = (Wallet as any).fromEntropy(args.privateKey, {}, 'secp256k1');
   const drops = decToRaw(args.amount, 6);
@@ -292,11 +292,27 @@ export async function tronNativeSend(args: {
   return String(bc.txid || tx.txID || '');
 }
 
-export async function xmrWalletSend(args: { to: string; amount: string }): Promise<string> {
+/**
+ * Broadcast an XMR transfer from the custodial monero-wallet-rpc wallet.
+ *
+ * All platform XMR subaddresses live under a single wallet account
+ * (account_index 0). Subaddresses do not have independent private spend
+ * keys in this model — the wallet spends from the shared account balance.
+ * Per-user isolation is enforced by the application ledger + reserved
+ * subaddress indices (pool = 0, users = 1+), not by separate keys.
+ *
+ * Optional accountIndex is accepted for future multi-account layouts;
+ * default remains 0 (the only account this deployment uses).
+ */
+export async function xmrWalletSend(args: { to: string; amount: string; accountIndex?: number }): Promise<string> {
   assertPositive(args.amount);
   const url = process.env.XMR_WALLET_RPC_URL;
   if (!url) throw Object.assign(new Error('XMR_WALLET_RPC_URL not configured'), { code: 'BROADCAST_FAILED' });
   const atomic = decToRaw(args.amount, 12);
+  const accountIndex =
+    Number.isInteger(args.accountIndex) && (args.accountIndex as number) >= 0
+      ? (args.accountIndex as number)
+      : 0;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -306,7 +322,7 @@ export async function xmrWalletSend(args: { to: string; amount: string }): Promi
       method: 'transfer',
       params: {
         destinations: [{ amount: Number(atomic), address: args.to }],
-        account_index: 0,
+        account_index: accountIndex,
         priority: 0,
         do_not_relay: false,
       },

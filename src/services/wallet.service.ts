@@ -25,11 +25,54 @@ export interface WalletProvider {
   /** Best-effort on-chain discovery of a tx broadcast after a crash before the DB was updated. */
   discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }): Promise<string | null>;
 }
-async function xmrWalletRpcAddress(index: number): Promise<string> {
-  const url = env.XMR_WALLET_RPC_URL; if (!url) throw new Error('MONERO real addresses require XMR_WALLET_RPC_URL (monero-wallet-rpc get_address)');
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_address', params: { account_index: 0, address_index: index } }) });
+/**
+ * Monero subaddress layout (single monero-wallet-rpc account_index 0):
+ *   - index 0 is RESERVED for the custodial pool hot deposit address only
+ *   - user deposit subaddresses start at XMR_USER_SUBADDRESS_MIN (1+)
+ * Sharing index 0 with users allowed the pool upsert to reassign the first
+ * user's DepositAddress row to POOL_OWNER_ID and steal subsequent deposits.
+ */
+export const XMR_POOL_SUBADDRESS_INDEX = 0;
+export const XMR_USER_SUBADDRESS_MIN = 1;
+
+async function xmrWalletRpc(method: string, params: Record<string, unknown>): Promise<any> {
+  const url = env.XMR_WALLET_RPC_URL;
+  if (!url) throw new Error('MONERO real addresses require XMR_WALLET_RPC_URL (monero-wallet-rpc)');
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
   if (!r.ok) throw new Error('XMR wallet RPC HTTP ' + r.status);
-  const j: any = await r.json(); const addr = j?.result?.address; if (!addr) throw new Error('XMR wallet RPC returned no address'); return String(addr);
+  const j: any = await r.json();
+  if (j?.error) throw new Error('XMR wallet RPC ' + method + ': ' + JSON.stringify(j.error));
+  return j?.result;
+}
+
+/** Resolve (or create) a subaddress at a specific address_index under account 0. */
+async function xmrWalletRpcAddress(index: number): Promise<string> {
+  if (!Number.isInteger(index) || index < 0) throw new Error('XMR address_index must be a non-negative integer');
+  try {
+    const got = await xmrWalletRpc('get_address', { account_index: 0, address_index: index });
+    if (got?.address) return String(got.address);
+  } catch {
+    // Fall through to create_address path.
+  }
+  // create_address only appends the next index; walk until we reach `index`.
+  for (let guard = 0; guard < index + 8; guard++) {
+    const created = await xmrWalletRpc('create_address', {
+      account_index: 0,
+      label: index === XMR_POOL_SUBADDRESS_INDEX ? 'pool' : 'user-sub',
+    });
+    const createdIndex = Number(created?.address_index);
+    if (createdIndex === index && created?.address) return String(created.address);
+    if (createdIndex > index) {
+      const got = await xmrWalletRpc('get_address', { account_index: 0, address_index: index });
+      if (got?.address) return String(got.address);
+      break;
+    }
+  }
+  throw new Error('XMR wallet RPC could not resolve subaddress index ' + index);
 }
 export class RealWalletProvider implements WalletProvider {
   assertEscrowAvailable(): void {
@@ -130,11 +173,15 @@ export class WalletService {
       // index per user (stored in derivationIndex) so the destination address itself
       // attributes every deposit to exactly one account. Unique(network,address)
       // constraint + retry resolves concurrent allocation races.
+      // NEVER allocate XMR_POOL_SUBADDRESS_INDEX (0): that index is reserved for the
+      // pool hot deposit address. User indices start at XMR_USER_SUBADDRESS_MIN (1).
       for (let attempt = 0; attempt < 8; attempt++) {
         const again = await prisma.depositAddress.findFirst({ where: { userId, network, asset, isActive: true } });
         if (again) return again;
         const max = await prisma.depositAddress.aggregate({ where: { network }, _max: { derivationIndex: true } });
-        const idx = (max._max.derivationIndex ?? -1) + 1;
+        let idx = (max._max.derivationIndex ?? -1) + 1;
+        if (idx < XMR_USER_SUBADDRESS_MIN) idx = XMR_USER_SUBADDRESS_MIN;
+        if (idx === XMR_POOL_SUBADDRESS_INDEX) idx = XMR_USER_SUBADDRESS_MIN;
         const address = await this.provider.deriveAddress(userId, network, asset, idx);
         try { return await prisma.depositAddress.create({ data: { userId, network, asset, address, derivationIndex: idx } }); }
         catch { const winner = await prisma.depositAddress.findFirst({ where: { network, address } }); if (winner && winner.userId === userId) return winner; /* collision with another user's idx: retry with next */ }
