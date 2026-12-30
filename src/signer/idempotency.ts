@@ -21,6 +21,7 @@
 import { createHash } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import type { Network } from '@prisma/client';
+import { normalizeTxHash } from '../utils/txHash.js';
 
 const prisma = new PrismaClient({ log: ['error'] });
 
@@ -43,7 +44,7 @@ export function payloadHash(p: BroadcastPayload): string {
 }
 
 /** Error codes that POSITIVELY prove nothing was broadcast (refused before signing/sending). */
-export const DEFINITE_NO_BROADCAST_CODES = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'INVALID_DESTINATION', 'CORRELATION_PAYLOAD_MISMATCH']);
+export const DEFINITE_NO_BROADCAST_CODES = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'INVALID_DESTINATION', 'CORRELATION_PAYLOAD_MISMATCH', 'TX_HASH_ALREADY_RECORDED']);
 export function isDefiniteNoBroadcastCode(code: string | undefined): boolean {
   return !!code && DEFINITE_NO_BROADCAST_CODES.has(code);
 }
@@ -94,6 +95,29 @@ export async function claimBroadcast(correlationId: string, p: BroadcastPayload)
     });
     return reclaimed.count === 1 ? { kind: 'claimed' } : { kind: 'in-flight' };
   }
+}
+
+/**
+ * Persist the SIGNED tx hash BEFORE broadcasting (called from chains.ts
+ * between sign and submit). If the process dies after broadcast but before
+ * completeBroadcast, the exact hash is already durable: the API looks it up
+ * by correlationId and verifies THAT hash on-chain, instead of matching any
+ * look-alike transfer by sender/recipient/amount (which let sweep #1 "prove"
+ * sweeps 2-9). A hash already recorded for a DIFFERENT correlationId is never
+ * reused: refuse definite (nothing broadcast by us for this correlation).
+ */
+export async function recordSignedBroadcast(correlationId: string, network: Network, txHash: string): Promise<string> {
+  const canonical = normalizeTxHash(network, txHash);
+  const clash = await prisma.signerBroadcast.findFirst({ where: { txHash: canonical, correlationId: { not: correlationId } }, select: { correlationId: true } });
+  if (clash) throw Object.assign(new Error('Signed txHash already recorded for correlationId ' + clash.correlationId + '; refusing to broadcast/reuse'), { code: 'TX_HASH_ALREADY_RECORDED' });
+  await prisma.signerBroadcast.update({ where: { correlationId }, data: { txHash: canonical } });
+  return canonical;
+}
+
+/** Exact-hash lookup for API-side post-error discovery: the hash recorded pre-broadcast for this correlationId, if any. */
+export async function lookupBroadcast(correlationId: string): Promise<{ correlationId: string; network: Network; status: string; txHash: string | null } | null> {
+  const row = await prisma.signerBroadcast.findUnique({ where: { correlationId }, select: { correlationId: true, network: true, status: true, txHash: true } });
+  return row ? { ...row, status: String(row.status) } : null;
 }
 
 export async function completeBroadcast(correlationId: string, txHash: string): Promise<void> {

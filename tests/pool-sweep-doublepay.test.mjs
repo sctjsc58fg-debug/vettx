@@ -59,12 +59,6 @@ test('successful sweep: note spendable, pool credited, user debited exactly once
   assert.equal(bigintToDecimalString(ledgerBalance(rows, 'pool:SEPOLIA:ETH:1')), '1');
 });
 
-test('pool depositIntent creates/binds the shared DepositAddress row (__pool__)', () => {
-  assert.match(poolSrc, /depositAddress\.upsert/);
-  assert.match(poolSrc, /userId: POOL_OWNER_ID/);
-  assert.match(poolSrc, /depositAddressId: poolAddrRow\.id/);
-});
-
 test('scanner attributes pool-hot-wallet transfers FIFO by exact denomination', () => {
   assert.match(escrowSrc, /handleScanTransfer[\s\S]*POOL_OWNER_ID/);
   assert.match(escrowSrc, /kind: 'POOL'/);

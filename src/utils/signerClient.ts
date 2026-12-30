@@ -74,6 +74,15 @@ export async function deriveAddressRemote(args: {
   });
 }
 
+/** Hash recorded pre-broadcast for this correlationId (null if none/unreachable). Never matches by amount. */
+export async function lookupBroadcastRemote(correlationId: string): Promise<{ correlationId: string; status: string; txHash: string | null } | null> {
+  try {
+    return await signerFetch('/v1/broadcasts/' + encodeURIComponent(correlationId), { method: 'GET' });
+  } catch {
+    return null;
+  }
+}
+
 export async function signAndBroadcastRemote(args: {
   correlationId: string;
   fromUserId: string;

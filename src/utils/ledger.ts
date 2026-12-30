@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
 import { parseDecimalToBigInt } from './money.js';
+import { ConflictError, ForbiddenError } from './errors.js';
 
 /**
  * Account-side ledger balances. A row contributes to an account's
@@ -43,4 +44,38 @@ export async function ledgerBalanceBigInt(
     WHERE ${Prisma.join(conds, ' AND ')}
   `);
   return parseDecimalToBigInt(String(rows[0]?.bal ?? '0'));
+}
+
+/**
+ * THE shared wallet debit lock. Every path that spends a user's available
+ * balance (escrow fundOrderFromBalance, pool fundFromBalance, withdrawals)
+ * MUST call this inside its transaction, before reading the balance.
+ *
+ * Why: fundOrderFromBalance relied on serializable isolation alone and
+ * never bumped WalletAccount.version, while pool.fundFromBalance used a
+ * plain (read-committed) transaction with an optimistic version check.
+ * Run concurrently under read-committed, both could read the same balance
+ * and both debit it -- a double spend.
+ *
+ * Takes SELECT ... FOR UPDATE on the WalletAccount row (the one row every
+ * debit of this user contends on), verifies ACTIVE, and bumps version.
+ * The row lock is held to commit, so concurrent debits queue here and then
+ * re-read the ledger balance with the first debit visible. The version
+ * bump also makes optimistic updateMany(version=...) claims conflict
+ * instead of silently passing. Ensure the row exists first (upsert);
+ * fails closed if missing.
+ */
+export async function lockWalletAccountTx(tx: LedgerClient, userId: string): Promise<{ id: string; version: number; status: string }> {
+  const rows = await tx.$queryRaw<Array<{ id: string; version: number; status: string }>>(
+    Prisma.sql`SELECT "id", "version", "status"::text AS "status" FROM "WalletAccount" WHERE "userId" = ${userId} FOR UPDATE`,
+  );
+  const acct = rows[0];
+  if (!acct) throw new ConflictError('Wallet account not found for lock; retry');
+  if (acct.status !== 'ACTIVE') throw new ForbiddenError('Wallet account is not active');
+  const bumped = await tx.walletAccount.updateMany({
+    where: { id: acct.id, version: acct.version, status: 'ACTIVE' },
+    data: { version: { increment: 1 } },
+  });
+  if (bumped.count === 0) throw new ConflictError('Concurrent wallet operation - please retry');
+  return { id: acct.id, version: acct.version + 1, status: acct.status };
 }

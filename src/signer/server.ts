@@ -15,7 +15,7 @@ import { Network, AssetCode } from '@prisma/client';
 import { deriveKeys, isValidAddressForNetwork } from '../utils/address.js';
 import { isNativePair, signAndBroadcast } from './chains.js';
 import { timingSafeEqual } from 'node:crypto';
-import { claimBroadcast, completeBroadcast, failBroadcast, isDefiniteNoBroadcastCode, resolveUnknownAsNotSent } from './idempotency.js';
+import { claimBroadcast, completeBroadcast, failBroadcast, isDefiniteNoBroadcastCode, resolveUnknownAsNotSent, recordSignedBroadcast, lookupBroadcast } from './idempotency.js';
 import { parseDecimalToBigInt } from '../utils/money.js';
 
 // Minimal env for signer process (does not load full API env schema)
@@ -187,6 +187,9 @@ app.post('/v1/sign-and-broadcast', async (req, reply) => {
       asset: body.asset,
       amount: body.amount,
       toAddress: body.toAddress,
+      // Persist the signed hash BEFORE broadcast: post-error discovery then
+      // verifies this exact hash (never a look-alike transfer).
+      onSigned: async (signedHash) => { await recordSignedBroadcast(body.correlationId, body.network, signedHash); },
     });
     if (!txHash || String(txHash).startsWith('mock_')) {
       // No hash returned: cannot prove nothing landed -> UNKNOWN, not FAILED.
@@ -211,6 +214,12 @@ app.post('/v1/sign-and-broadcast', async (req, reply) => {
     const outCode = definite ? code : code === 'BROADCAST_FAILED' ? 'BROADCAST_UNKNOWN' : code;
     return reply.status(status).send({ error: { code: outCode, message } });
   }
+});
+
+// Exact-hash lookup for API-side post-error discovery (same shared token).
+app.get('/v1/broadcasts/:correlationId', async (req) => {
+  const row = await lookupBroadcast(String((req.params as any).correlationId ?? ''));
+  return row ?? { correlationId: String((req.params as any).correlationId ?? ''), network: null, status: 'NOT_FOUND', txHash: null };
 });
 
 const resolveSchema = z.object({ correlationId: z.string().min(1).max(256), provenNotSent: z.literal(true) });

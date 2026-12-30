@@ -117,8 +117,10 @@ services:
       BTC_RPC_URL: ${BTC_RPC_URL:-}
       ESPLORA_API_URL: ${ESPLORA_API_URL:-}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      SOLANA_DEVNET_RPC_URL: ${SOLANA_DEVNET_RPC_URL:-https://api.devnet.solana.com}
       SOLANA_CLUSTER: ${SOLANA_CLUSTER:-mainnet-beta}
       TRON_RPC_URL: ${TRON_RPC_URL:-}
+      TRON_API_KEY: ${TRON_API_KEY:-}
       XRP_RPC_URL: ${XRP_RPC_URL:-}
       XRP_WS_URL: ${XRP_WS_URL:-}
       XMR_RPC_URL: ${XMR_RPC_URL:-}
@@ -195,10 +197,12 @@ services:
       ETH_RPC_URL: ${ETH_RPC_URL:-}
       BSC_RPC_URL: ${BSC_RPC_URL:-}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      SOLANA_DEVNET_RPC_URL: ${SOLANA_DEVNET_RPC_URL:-https://api.devnet.solana.com}
       SOLANA_CLUSTER: ${SOLANA_CLUSTER:-mainnet-beta}
       XRP_RPC_URL: ${XRP_RPC_URL:-}
       XRP_WS_URL: ${XRP_WS_URL:-}
       TRON_RPC_URL: ${TRON_RPC_URL:-}
+      TRON_API_KEY: ${TRON_API_KEY:-}
       BTC_RPC_URL: ${BTC_RPC_URL:-}
       XMR_RPC_URL: ${XMR_RPC_URL:-}
       XMR_DAEMON_RPC_URL: ${XMR_DAEMON_RPC_URL:-}
@@ -267,8 +271,10 @@ services:
       BTC_RPC_URL: ${BTC_RPC_URL:-}
       ESPLORA_API_URL: ${ESPLORA_API_URL:-}
       SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      SOLANA_DEVNET_RPC_URL: ${SOLANA_DEVNET_RPC_URL:-https://api.devnet.solana.com}
       SOLANA_CLUSTER: ${SOLANA_CLUSTER:-mainnet-beta}
       TRON_RPC_URL: ${TRON_RPC_URL:-}
+      TRON_API_KEY: ${TRON_API_KEY:-}
       XRP_RPC_URL: ${XRP_RPC_URL:-}
       XRP_WS_URL: ${XRP_WS_URL:-}
       XMR_RPC_URL: ${XMR_RPC_URL:-}
@@ -330,6 +336,10 @@ services:
     volumes:
       - .:/workspaces/p2p-marketplace-api
       - dev_node_modules:/workspaces/p2p-marketplace-api/node_modules
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:3000:3000"
     environment:
       NODE_ENV: development
       DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
@@ -344,7 +354,7 @@ services:
         condition: service_healthy
     stdin_open: true
     tty: true
-    command: ["sleep", "infinity"]
+    command: ["sh", "-c", "npx prisma generate && npm run dev"]
 volumes:
   postgres_data:
   redis_data:

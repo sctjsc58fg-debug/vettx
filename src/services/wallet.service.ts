@@ -22,8 +22,8 @@ export interface WalletProvider {
   releaseEscrow(args: { orderId: string; sellerId?: string; network: Network; asset: AssetCode; amount: string; toAddress: string }): Promise<{ releaseTxHash: string }>;
   send(args: { fromUserId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; fromIndex?: number; correlationId: string }): Promise<{ txHash: string }>;
   depositAddress(userId: string, network: Network, asset: AssetCode): string;
-  /** Best-effort on-chain discovery of a tx broadcast after a crash before the DB was updated. */
-  discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }): Promise<string | null>;
+  /** Exact-hash proof a broadcast landed (signer-recorded hash for this correlationId, verified on-chain). Never amount-matched. */
+  discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date; correlationId?: string; expectedTxHash?: string }): Promise<string | null>;
 }
 /**
  * Monero subaddress layout (single monero-wallet-rpc account_index 0):
@@ -138,8 +138,8 @@ export class RealWalletProvider implements WalletProvider {
     return { txHash };
   }
   depositAddress(userId: string, network: Network, asset: AssetCode) { return hotAddressForUser(userId, network, asset, 0); }
-  /** Delegates to discovery.ts (all chains). null = not found/cannot prove, never "proven absent". */
-  async discoverOutgoingTx(a: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }): Promise<string | null> {
+  /** Delegates to discovery.ts (all chains, exact-hash only). null = not found/cannot prove, never "proven absent". */
+  async discoverOutgoingTx(a: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date; correlationId?: string; expectedTxHash?: string }): Promise<string | null> {
     const { discoverOutgoingTx } = await import('./discovery.js');
     return discoverOutgoingTx(a);
   }
@@ -196,7 +196,7 @@ export class WalletService {
     // Shared-address model: one deposit address per user/network/asset; intents differentiate orders/top-ups.
     return this.getOrCreateDepositAddress(userId, network, asset);
   }
-  async discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }) {
+  async discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date; correlationId?: string; expectedTxHash?: string }) {
     const { discoverOutgoingTx } = await import('./discovery.js');
     return discoverOutgoingTx(args);
   }
@@ -205,7 +205,7 @@ export class WalletService {
     const e: any = err;
     const code = String(e?.code ?? '');
     const msg = String(e?.message ?? err ?? '');
-    const definiteCodes = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION']);
+    const definiteCodes = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION', 'TX_HASH_ALREADY_RECORDED']);
     if (definiteCodes.has(code)) return true;
     if (e?.status === 400 && code !== 'BROADCAST_FAILED') return true;
     return /requires SIGNER_ENABLED|WALLET_MASTER_SECRET not configured|SIGNER_URL is not configured|Invalid destination|exceeds signer per-send|Insufficient funds|did not return a real on-chain tx hash|escrow release requires/i.test(msg);

@@ -1,6 +1,7 @@
 import prisma from '../utils/prisma.js';
 import { env } from '../config/env.js';
 import { Network, AssetCode } from '@prisma/client';
+import { normalizeTxHash } from '../utils/txHash.js';
 
 /**
  * RPC watcher: polls for incoming transfers to shared deposit addresses and
@@ -70,8 +71,11 @@ export class DepositWatcher {
     return found;
   }
   async enqueueDetected(t: DetectedTransfer): Promise<void> {
+    // Canonical hash only (utils/txHash.ts): rescans of the same tx in a
+    // different case must coalesce to one job / one credit. Malformed
+    // candidates are dropped here; ChainService re-validates downstream.
+    try { t = { ...t, txHash: normalizeTxHash(t.network, t.txHash) }; } catch { return; }
     const { jobService } = await import('./job.service.js');
-    // Dedupe by network+txHash: rescans coalesce to one live job.
     await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t }, 'scan:' + t.network + ':' + t.txHash);
   }
   async scanAll(): Promise<number> {
@@ -88,12 +92,24 @@ export class DepositWatcher {
   }
   async scanSolana(): Promise<number> {
     const { rpcUrlFor } = await import('../config/networks.js');
-    const rpc = rpcUrlFor(Network.SOLANA_DEVNET) ?? rpcUrlFor(Network.SOLANA); if (!rpc) return 0;
-    const addrs = await prisma.depositAddress.findMany({ where: { network: { in: [Network.SOLANA, Network.SOLANA_DEVNET] }, asset: AssetCode.SOL, isActive: true }, take: 200 });
+    // Per-network RPC + per-network address rows: SOLANA and SOLANA_DEVNET
+    // share derived addresses, so scanning both networks' rows against ONE
+    // RPC enqueued the same cluster's tx under both networks (double credit).
     let found = 0;
-    for (const a of addrs) {
-      const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: [a.address, { limit: 20 }] });
-      for (const s of res?.result ?? []) { if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue; if (s?.err != null) continue; /* failed tx: no lamports moved; ChainService also rejects on meta.err */ await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 }); found++; }
+    // Genesis-pin each Solana RPC before scanning it: if an operator points
+    // SOLANA at a devnet endpoint (or vice versa), scanning that RPC would
+    // enqueue the other cluster's signatures under this network and the
+    // (correctly pinned) verifier would still refuse them -- but enqueuing
+    // at all is the double-credit smell, so skip the mismatched network.
+    const { assertSolanaCluster } = await import('./chain.service.js');
+    for (const net of [Network.SOLANA, Network.SOLANA_DEVNET]) {
+      const rpc = rpcUrlFor(net); if (!rpc) continue;
+      try { await assertSolanaCluster(rpc, net); } catch { continue; }
+      const addrs = await prisma.depositAddress.findMany({ where: { network: net, asset: AssetCode.SOL, isActive: true }, take: 200 });
+      for (const a of addrs) {
+        const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: [a.address, { limit: 20 }] }).catch(() => null);
+        for (const s of res?.result ?? []) { if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue; if (s?.err != null) continue; /* failed tx: no lamports moved; ChainService also rejects on meta.err + genesis pin */ await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 }); found++; }
+      }
     }
     return found;
   }
@@ -148,12 +164,16 @@ export class DepositWatcher {
     const addrs = await prisma.depositAddress.findMany({ where: { network: Network.TRON, asset: AssetCode.TRX, isActive: true }, take: 200 });
     let found = 0;
     for (const a of addrs) {
-      const res = await fetch(rpc + '/v1/accounts/' + a.address + '/transactions?limit=20&only_confirmed=true').catch(() => null);
+      const res = await fetch(rpc + '/v1/accounts/' + encodeURIComponent(a.address) + '/transactions?limit=20&only_confirmed=true&onlyTo=true').catch(() => null);
       if (!res?.ok) continue;
       const body: any = await res.json().catch(() => null);
       for (const t of body?.data ?? []) {
         const hash = String(t?.txID ?? ''); if (!hash) continue;
+        // only_confirmed+onlyTo already scopes this to inbound confirmed
+        // transfers; when a ret block is present it must be SUCCESS
+        // (failed transfers move no coins -- ChainService re-verifies too).
         const ret = String(t?.ret?.[0]?.contractRet ?? ''); if (ret && ret !== 'SUCCESS') continue;
+        if (t?.raw_data?.contract?.some?.((c: any) => c?.type && c.type !== 'TransferContract')) continue;
         await this.enqueueDetected({ txHash: hash, network: Network.TRON, asset: AssetCode.TRX, toAddress: a.address, receivedAmount: '0', confirmations: Number(t?.blockNumber ? 1 : 0) }); found++;
       }
     }

@@ -828,6 +828,7 @@ model SignerBroadcast {
   updatedAt     DateTime @updatedAt
 
   @@index([status, expiresAt])
+  @@unique([txHash])
 }
 
 model AuditLog {

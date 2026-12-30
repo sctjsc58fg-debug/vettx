@@ -1,10 +1,39 @@
 
-import { createPublicClient, http, type Address } from 'viem';
+import { createPublicClient, http, type Address, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem';
+
+/** RPC outage/transport failure during verification. Callers (reorg sweep, claim paths) must fail closed/retry on this, NEVER treat it as tx-missing. Genuine missing/reverted txs use plain Error messages containing 'not found'/'reverted' without this marker. */
+export class RpcOutageError extends Error { readonly code = 'RPC_ERROR'; constructor(msg: string) { super('RPC_ERROR: ' + msg); this.name = 'RpcOutageError'; } }
+function isNotFoundErr(e: any): boolean { return e instanceof TransactionNotFoundError || e instanceof TransactionReceiptNotFoundError || String(e?.name ?? '') === 'TransactionNotFoundError' || String(e?.name ?? '') === 'TransactionReceiptNotFoundError'; }
 import { sepolia, mainnet, bsc } from 'viem/chains';
 import { Network, AssetCode } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import { rpcUrlFor } from '../config/networks.js';
+import { rpcUrlFor, SOLANA_GENESIS_HASHES, solanaRpcUrlsCollide } from '../config/networks.js';
+
+/** One Tron full-node HTTP call (REST path, NOT JSON-RPC). */
+async function tronPost(rpc: string, path: string, body: unknown): Promise<any> {
+  const r = await fetch(rpc.replace(/\/+$/, '') + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tronHeaders() }, body: JSON.stringify(body ?? {}) });
+  if (!r.ok) throw new Error('TRON RPC HTTP ' + r.status + ' on ' + path);
+  return r.json();
+}
+/** TronGrid API key (optional; raises rate limits). Sent as TRON-PRO-API-KEY. */
+function tronHeaders(): Record<string, string> {
+  const k = (process.env.TRON_API_KEY || '').trim();
+  return k ? { 'TRON-PRO-API-KEY': k } : {};
+}
+async function tronGetTx(rpc: string, txHash: string): Promise<any> {
+  const r = await tronPost(rpc, '/wallet/gettransactionbyid', { value: txHash });
+  return r?.result ?? r;
+}
+async function tronGetTxInfo(rpc: string, txHash: string): Promise<any> {
+  const r = await tronPost(rpc, '/wallet/gettransactioninfobyid', { value: txHash });
+  return r?.result ?? r;
+}
+async function tronGetNowBlock(rpc: string): Promise<any> {
+  const r = await tronPost(rpc, '/wallet/getnowblock', {});
+  return r?.result ?? r;
+}
 import { env } from '../config/env.js';
+import { normalizeTxHash, canonicalTxHashFromChain } from '../utils/txHash.js';
 
 /**
  * SERVER-SIDE chain verification. Browser/wagmi/RPC claims are NEVER trusted:
@@ -14,7 +43,7 @@ import { env } from '../config/env.js';
  */
 export interface TxOutput { toAddress: string; amount: string; }
 export interface TxInput { fromAddress: string; amount: string; }
-export interface VerifiedTx { receivedAmount: string; confirmations: number; toAddress: string; asset: AssetCode; fromAddress?: string; reorged?: boolean; outputs?: TxOutput[]; inputs?: TxInput[]; }
+export interface VerifiedTx { /** Canonical txHash from the chain response (normalised per utils/txHash.ts) — the ONLY form ledger keys / intent.txHash may use. */ txHash: string; receivedAmount: string; confirmations: number; toAddress: string; asset: AssetCode; fromAddress?: string; reorged?: boolean; outputs?: TxOutput[]; inputs?: TxInput[]; }
 /** Sum of outputs paying `toAddress` (exact address match, case-insensitive). 0n if none / no outputs parsed. */
 /**
  * Inputs spending FROM `address` in a verified tx (BTC change spends).
@@ -184,8 +213,43 @@ async function fetchJson(url: string, body: unknown): Promise<any> {
   if (!r.ok) throw new Error('RPC HTTP ' + r.status);
   return r.json();
 }
+const solanaGenesisCache = new Map<string, string>();
+// In-flight genesis lookups, keyed by RPC URL: two concurrent verifies must
+// not race two getGenesisHash calls for one URL (the second write would
+// silently win and could pin a swapped endpoint to the wrong network).
+const solanaGenesisInflight = new Map<string, Promise<string>>();
+/**
+ * Pin the Solana RPC to the claimed network by genesis hash. SOLANA and
+ * SOLANA_DEVNET share addresses/signatures, so without this a devnet RPC
+ * verifies devnet txs as mainnet SOLANA (free devnet SOL -> real balance).
+ * Fail closed on unknown/unreachable genesis. Cached per RPC URL (env is
+ * static per process).
+ */
+export async function assertSolanaCluster(rpc: string, network: Network): Promise<void> {
+  const expected = SOLANA_GENESIS_HASHES[network];
+  if (!expected) throw new Error('Unsupported Solana network for verification: ' + network);
+  let actual = solanaGenesisCache.get(rpc);
+  if (!actual) {
+    let inflight = solanaGenesisInflight.get(rpc);
+    if (!inflight) {
+      inflight = (async () => {
+        const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getGenesisHash' }).catch(() => null);
+        return String(res?.result ?? '');
+      })();
+      solanaGenesisInflight.set(rpc, inflight);
+    }
+    try { actual = await inflight; } finally { solanaGenesisInflight.delete(rpc); }
+    if (!actual) throw new Error('Could not determine Solana RPC genesis hash for ' + network + '; refusing to verify');
+    solanaGenesisCache.set(rpc, actual);
+  }
+  if (actual !== expected) throw new Error('Solana RPC cluster mismatch for ' + network + ': genesis hash ' + actual + ' != expected ' + expected + ' (RPC points at a different cluster); refusing to verify');
+}
 export class ChainService {
   async verifyTx(network: Network, txHash: string, expectedAsset?: AssetCode, expectedToAddress?: string): Promise<VerifiedTx> {
+    // Validate + canonicalise BEFORE the hash touches any RPC param or URL
+    // (e.g. BTC Esplora `/tx/<txid>#1` must never resolve-and-split keys).
+    const canonicalTxHash = normalizeTxHash(network, txHash);
+    txHash = canonicalTxHash;
     if (network === Network.SEPOLIA || network === Network.ETHEREUM || network === Network.BSC) return this.verifyEvm(network, txHash, expectedAsset);
     if (network === Network.SOLANA || network === Network.SOLANA_DEVNET) return this.verifySolana(network, txHash, expectedToAddress);
     if (network === Network.BITCOIN) return this.verifyBtc(txHash, expectedToAddress);
@@ -202,18 +266,27 @@ export class ChainService {
     const client = createPublicClient({ chain, transport: http(rpc) });
     const actualChainId = await client.getChainId();
     if (actualChainId !== chain.id) throw new Error('Configured RPC chain ID mismatch for ' + network + ': expected ' + chain.id + ', received ' + actualChainId);
-    const tx = await client.getTransaction({ hash: txHash as Address }).catch(() => null);
-    const receipt = await client.getTransactionReceipt({ hash: txHash as Address }).catch(() => null);
-    if (!tx || !receipt || receipt.status !== 'success') throw new Error('EVM tx not found or reverted');
-    const latest = await client.getBlockNumber();
+    let tx: any; let receipt: any;
+    try { tx = await client.getTransaction({ hash: txHash as Address }); } catch (e: any) { if (isNotFoundErr(e)) throw new Error('EVM tx not found'); throw new RpcOutageError('getTransaction failed: ' + String(e?.message ?? e).slice(0, 200)); }
+    try { receipt = await client.getTransactionReceipt({ hash: txHash as Address }); } catch (e: any) { if (isNotFoundErr(e)) throw new Error('EVM tx not found (no receipt)'); throw new RpcOutageError('getTransactionReceipt failed: ' + String(e?.message ?? e).slice(0, 200)); }
+    if (receipt.status !== 'success') throw new Error('EVM tx reverted');
+    if (!tx) throw new Error('EVM tx not found');
+    let latest: bigint; try { latest = await client.getBlockNumber(); } catch (e: any) { throw new RpcOutageError('getBlockNumber failed: ' + String(e?.message ?? e).slice(0, 200)); }
     const confirms = Number(latest - receipt.blockNumber + 1n);
     if (!tx.to || tx.value <= 0n) throw new Error('EVM transaction must be a successful native-coin transfer to an address');
-    return { receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress: tx.to, asset: nativeAsset, fromAddress: tx.from };
+    return { txHash: canonicalTxHashFromChain(network, tx.hash, txHash), receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress: tx.to, asset: nativeAsset, fromAddress: tx.from };
   }
   private async verifySolana(network: Network, txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
-    const rpc = rpcUrlFor(network); if (!rpc) throw new Error('Solana RPC not configured');
+    const rpc = rpcUrlFor(network); if (!rpc) throw new Error('Solana RPC not configured for ' + network);
+    // Hard stop on the shared-RPC double credit: with both networks on one
+    // URL every downstream check (addresses, signatures) is identical for
+    // SOLANA and SOLANA_DEVNET, so a devnet tx would verify as mainnet.
+    if (solanaRpcUrlsCollide()) throw new Error('SOLANA_RPC_URL and SOLANA_DEVNET_RPC_URL must differ; refusing to verify Solana tx (shared RPC lets one signature credit on both SOLANA and SOLANA_DEVNET)');
+    if (network === Network.SOLANA_DEVNET && !env.SOLANA_DEVNET_ENABLED) throw new Error('SOLANA_DEVNET verification disabled (SOLANA_DEVNET_ENABLED=false); refusing to verify');
+    await assertSolanaCluster(rpc, network);
     const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getTransaction', params: [txHash, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }] });
     const tx = res?.result; if (!tx) throw new Error('Solana tx not found');
+    const canonicalTxHash = canonicalTxHashFromChain(network, tx.transaction?.signatures?.[0], txHash);
     // A failed tx (insufficient lamports, program error, ...) still carries
     // its instructions in the message, so presence of a transfer ix proves
     // nothing. meta.err != null means no balance changes landed: refuse.
@@ -236,7 +309,7 @@ export class ChainService {
       const spent = inputs.filter((i) => i.fromAddress.toLowerCase() === expected).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
       const first = outputs.find((o) => o.toAddress.toLowerCase() === expected);
       // paid/spent are 18-decimal-scaled (parseDecimalBigIntLocal), so scale back at 18.
-      return { receivedAmount: scaleDown(paid - spent, 18), confirmations: confirms, toAddress: first?.toAddress ?? expectedToAddress, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+      return { txHash: canonicalTxHash, receivedAmount: scaleDown(paid - spent, 18), confirmations: confirms, toAddress: first?.toAddress ?? expectedToAddress, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
     }
     // No expected address (legacy claim path): toAddress stays the FIRST
     // destination for owner lookup, but receivedAmount is NO LONGER the
@@ -246,7 +319,7 @@ export class ChainService {
     const to = outputs[0]!.toAddress;
     const paidFirst = outputs.filter((o) => o.toAddress.toLowerCase() === to.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
     const spentFirst = inputs.filter((i) => i.fromAddress.toLowerCase() === to.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
-    return { receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: confirms, toAddress: to, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+    return { txHash: canonicalTxHash, receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: confirms, toAddress: to, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
   }
   private async verifyBtc(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = (process.env.BTC_RPC_URL || rpcUrlFor(Network.BITCOIN) || '').replace(/\/$/, '') || undefined;
@@ -262,7 +335,7 @@ export class ChainService {
       const confirms = tx.status?.confirmed && tip ? tip - Number(tx.status.block_height) + 1 : 0;
       const parsed = btcOutputsFromEsploraTx(tx, expectedToAddress);
       if (expectedToAddress && parsed.receivedAmount === '0') throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress);
-      return { receivedAmount: parsed.receivedAmount, confirmations: confirms, toAddress: parsed.toAddress, asset: AssetCode.BTC, outputs: parsed.outputs, inputs: parsed.inputs };
+      return { txHash: canonicalTxHashFromChain(Network.BITCOIN, tx.txid, txHash), receivedAmount: parsed.receivedAmount, confirmations: confirms, toAddress: parsed.toAddress, asset: AssetCode.BTC, outputs: parsed.outputs, inputs: parsed.inputs };
     }
     if (rpc) {
       const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getrawtransaction', params: [txHash, true] });
@@ -276,10 +349,10 @@ export class ChainService {
       // when available so change-spends net out exactly like the Esplora path.
       const inputs: TxInput[] = (tx.vin ?? []).filter((v: any) => v?.prevout?.scriptPubKey?.address).map((v: any) => ({ fromAddress: String(v.prevout.scriptPubKey.address), amount: String(v.prevout.value ?? 0) }));
       const all = outputs.reduce((acc: bigint, o: TxOutput) => acc + parseDecimalBigIntLocal(o.amount), 0n);
-      const received = expectedToAddress ? scaleDown(netToAddress({ receivedAmount: '0', confirmations: 0, toAddress: '', asset: AssetCode.BTC, outputs, inputs }, expectedToAddress), 18) : scaleDown(all, 18);
+      const received = expectedToAddress ? scaleDown(netToAddress({ txHash, receivedAmount: '0', confirmations: 0, toAddress: '', asset: AssetCode.BTC, outputs, inputs }, expectedToAddress), 18) : scaleDown(all, 18);
       if (expectedToAddress && received === '0') throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress);
       const first = expectedToAddress ? outputs.find((o) => o.toAddress.toLowerCase() === expectedToAddress.toLowerCase()) : outputs[0];
-      return { receivedAmount: received, confirmations: height > 0 ? tip - height + 1 : 0, toAddress: first?.toAddress ?? '', asset: AssetCode.BTC, outputs, inputs };
+      return { txHash: canonicalTxHashFromChain(Network.BITCOIN, tx.txid, txHash), receivedAmount: received, confirmations: height > 0 ? tip - height + 1 : 0, toAddress: first?.toAddress ?? '', asset: AssetCode.BTC, outputs, inputs };
     }
     throw new Error('BTC RPC not configured');
   }
@@ -308,7 +381,7 @@ export class ChainService {
     }
     const drops = BigInt(typeof delivered === 'object' ? String(delivered.value ?? '0') : String(delivered));
     if (drops <= 0n) throw new Error('XRP tx delivered zero drops; refusing to credit');
-    return { receivedAmount: scaleDown(drops, 6), confirmations: confirms, toAddress: String(tx.Destination ?? ''), asset: AssetCode.XRP, fromAddress: String(tx.Account ?? '') };
+    return { txHash: canonicalTxHashFromChain(Network.XRP, tx.hash, txHash), receivedAmount: scaleDown(drops, 6), confirmations: confirms, toAddress: String(tx.Destination ?? ''), asset: AssetCode.XRP, fromAddress: String(tx.Account ?? '') };
   }
   private async verifyXmr(txHash: string): Promise<VerifiedTx> {
     // Reliable XMR verification MUST go through our own wallet RPC: only the wallet
@@ -325,6 +398,7 @@ export class ChainService {
     // Amounts are atomic units (1e12). Confirmations come from the wallet transfer record.
     const confirms = Number(t.confirmations ?? 0);
     return {
+      txHash: canonicalTxHashFromChain(Network.MONERO, t.txid ?? t.txHash, txHash),
       receivedAmount: scaleDown(BigInt(t.amount ?? 0), 12),
       confirmations: confirms,
       toAddress: String(t.address ?? ''),
@@ -333,18 +407,21 @@ export class ChainService {
     };
   }
   private async verifyTron(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
-    const rpc = rpcUrlFor(Network.TRON); if (!rpc) throw new Error('TRON RPC not configured');
-    const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'gettransactionbyid', params: [txHash] });
-    const tx = res?.result ?? res; if (!tx?.txID) throw new Error('TRON tx not found');
+    const rpc = (rpcUrlFor(Network.TRON) ?? '').replace(/\/+$/, ''); if (!rpc) throw new Error('TRON RPC not configured');
+    // Tron full nodes expose a REST HTTP API (/wallet/*), NOT JSON-RPC:
+    // posting {method:'gettransactionbyid'} to a real node (e.g.
+    // api.trongrid.io) returns no txID, so verification must use the REST
+    // paths for every call. The stub RPC in tests emulates both.
+    const tx = await tronGetTx(rpc, txHash);
+    if (!tx?.txID) throw new Error('TRON tx not found');
     // The tx object alone proves only that it was submitted. Require the
     // on-chain receipt: contractRet must be present and exactly SUCCESS
     // (REVERT/OUT_OF_ENERGY/etc. moved no native coins into anyone's wallet).
-    const infoRes = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'gettransactioninfobyid', params: [txHash] }).catch(() => null);
-    const info = infoRes?.result ?? infoRes;
+    const info = await tronGetTxInfo(rpc, txHash).catch(() => null);
     const contractRet = String(info?.contractRet ?? '');
     if (contractRet !== 'SUCCESS') throw new Error('TRON tx did not succeed (contractRet=' + (contractRet || 'unknown') + '); refusing to credit');
-    const nowRes = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getnowblock', params: {} }).catch(() => null);
-    const tipNum = Number((nowRes?.result ?? nowRes)?.block_header?.raw_data?.number ?? 0); const txNum = Number(tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0); const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
+    const now = await tronGetNowBlock(rpc).catch(() => null);
+    const tipNum = Number(now?.block_header?.raw_data?.number ?? 0); const txNum = Number(tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0); const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
     // Per-destination outputs for EVERY contract in the tx — never just
     // contract[0]. A multi-transfer Tron tx paying the pool/dust first and
     // the rest elsewhere must credit ONLY what landed on the credited
@@ -352,6 +429,7 @@ export class ChainService {
     // processVerifiedDeposit run netToAddress against the expected address,
     // exactly like the BTC/Solana verifiers. Non-TransferContract (mixed
     // TRC-20) txs fail closed inside the parser.
+    const canonicalTxHash = canonicalTxHashFromChain(Network.TRON, tx.txID, txHash);
     const { outputs, inputs } = tronTransfersFromTx(tx);
     if (!outputs.length) throw new Error('No TRX TransferContract in tx (TRC-20/other contracts unsupported)');
     if (expectedToAddress) {
@@ -361,7 +439,7 @@ export class ChainService {
       const spent = inputs.filter((i) => i.fromAddress.toLowerCase() === expected.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
       const first = outputs.find((o) => o.toAddress.toLowerCase() === expected.toLowerCase());
       // paid/spent are 18-decimal-scaled (parseDecimalBigIntLocal), so scale back at 18.
-      return { receivedAmount: scaleDown(paid - spent, 18), confirmations: tip, toAddress: first?.toAddress ?? expected, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+      return { txHash: canonicalTxHash, receivedAmount: scaleDown(paid - spent, 18), confirmations: tip, toAddress: first?.toAddress ?? expected, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
     }
     // No expected address (legacy claim path): toAddress stays the FIRST
     // destination for owner lookup, but receivedAmount is NO LONGER the
@@ -371,8 +449,9 @@ export class ChainService {
     const to = outputs[0]!.toAddress;
     const paidFirst = outputs.filter((o) => o.toAddress.toLowerCase() === to.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
     const spentFirst = inputs.filter((i) => i.fromAddress.toLowerCase() === to.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
-    return { receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: tip, toAddress: to, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+    return { txHash: canonicalTxHash, receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: tip, toAddress: to, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
   }
 }
 export const chainService = new ChainService();
+export { normalizeTxHash, isValidTxHashFormat, canonicalTxHashFromChain } from '../utils/txHash.js';
 export { scaleDown as _scaleDownForTests };

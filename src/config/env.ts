@@ -116,10 +116,21 @@ const envSchema = z
     ETH_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     BSC_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     TRON_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    // Optional TronGrid API key (TRON-PRO-API-KEY header): raises rate limits
+    // on api.trongrid.io. Empty/unset = unauthenticated requests.
+    TRON_API_KEY: z.string().trim().optional(),
     BTC_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     BTC_NETWORK: z.enum(['mainnet','signet','regtest','testnet']).default('mainnet'),
     SOLANA_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).default('https://api.mainnet-beta.solana.com'),
+    // SOLANA_DEVNET gets its OWN RPC (never the mainnet URL): verification also
+    // pins the RPC genesis hash per network, so a devnet tx cannot verify as
+    // SOLANA (or vice versa) even if both URLs were pointed at one cluster.
+    SOLANA_DEVNET_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).default('https://api.devnet.solana.com'),
     SOLANA_CLUSTER: z.enum(['mainnet-beta','devnet','testnet']).default('mainnet-beta'),
+    // When true, SOLANA_DEVNET deposits are refused at verification outright
+    // (used as a belt-and-braces kill switch; verification is already pinned
+    // to the devnet genesis hash via SOLANA_DEVNET_RPC_URL).
+    SOLANA_DEVNET_ENABLED: z.string().optional().transform((v) => v !== 'false'),
     XRP_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).default('https://s1.ripple.com:51234'),
     XRP_WS_URL: z.string().refine((v)=>v===''||(()=>{const u=new URL(v);return u.protocol==='ws:'||u.protocol==='wss:'})(),{message:'XRP_WS_URL must use ws:// or wss://'}).optional(),
     XMR_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
@@ -232,6 +243,16 @@ const envSchema = z
     }
     if (parseDecimalSafe(data.WITHDRAWAL_TX_LIMIT_USD) > parseDecimalSafe(data.WITHDRAWAL_DAILY_LIMIT_USD)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['WITHDRAWAL_TX_LIMIT_USD'], message: 'WITHDRAWAL_TX_LIMIT_USD must be <= WITHDRAWAL_DAILY_LIMIT_USD' });
+    }
+    // A single shared Solana RPC URL for both networks is the double-credit
+    // bug: same derived addresses + signatures, one cluster's tx verifying
+    // as both. Refuse a config where both point at the same URL (trailing
+    // slash normalised); genesis pinning in verifySolana/signer is defence
+    // in depth on top of this, not a substitute for separate URLs.
+    const solMain = (data.SOLANA_RPC_URL || '').trim().replace(/\/+$/, '');
+    const solDev = (data.SOLANA_DEVNET_RPC_URL || '').trim().replace(/\/+$/, '');
+    if (solMain && solDev && solMain === solDev) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SOLANA_DEVNET_RPC_URL'], message: 'SOLANA_RPC_URL and SOLANA_DEVNET_RPC_URL must differ: SOLANA and SOLANA_DEVNET share derived addresses and signatures, so one RPC URL lets a single-cluster tx credit on both networks (devnet SOL minted as mainnet SOLANA)' });
     }
     if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['JWT_REFRESH_SECRET'], message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET' });

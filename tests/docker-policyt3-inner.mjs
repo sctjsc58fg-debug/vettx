@@ -130,6 +130,9 @@ try {
   note('=== proof only on seller dispute: gate, buyer submission, then staff release ===');
   stubSuccess(suf + 'd');
   const od = await mkOrder({ status: 'FIAT_SENT', fiatPriceSnapshot: '100', fiatSentAmount: '1000', fiatProofHash: null });
+  // realistic lock pair: dispute release requires lockedAmount + a matching ESCROW_LOCK entry
+  await prisma.escrowLedgerEntry.create({ data: { orderId: od.id, userId: sellerId, entryType: 'DEPOSIT_CREDIT', account: 'user:' + sellerId + ':available', counterAccount: 'deposit:fixture-d' + suf, amount: '10', asset: 'TRX', network: 'TRON', txRef: 'fixture-d', idempotencyKey: 'pol3-dlock-credit-' + suf } });
+  await prisma.escrowLedgerEntry.create({ data: { orderId: od.id, userId: sellerId, entryType: 'ESCROW_LOCK', account: 'user:' + sellerId + ':available', counterAccount: 'escrow:' + od.id, amount: '10', asset: 'TRX', network: 'TRON', txRef: 'fixture-d', idempotencyKey: 'pol3-dlock-debit-' + suf } });
   r = await req('POST', '/api/escrow/orders/' + od.id + '/disputes', { reason: 'fiat not received' }, sellerToken);
   check('seller opened dispute', r.status === 201, r.text);
   const disputeId = r.json?.data?.id;

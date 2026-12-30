@@ -1,174 +1,139 @@
 import { Network, AssetCode } from '@prisma/client';
 import prisma from '../utils/prisma.js';
 import { env } from '../config/env.js';
-import { rpcUrlFor } from '../config/networks.js';
-import { hotAddressForUser } from '../utils/signer.js';
+import { chainService, normalizeTronAddress } from './chain.service.js';
+import { normalizeTxHash } from '../utils/txHash.js';
+import { lookupBroadcastRemote } from '../utils/signerClient.js';
 import { parseDecimalToBigInt } from '../utils/money.js';
-import { createPublicClient, http, formatUnits } from 'viem';
-import { sepolia, mainnet, bsc } from 'viem/chains';
 
-export interface DiscoverArgs { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date }
+export interface DiscoverArgs {
+  userId: string;
+  network: Network;
+  asset: AssetCode;
+  amount: string;
+  toAddress: string;
+  after: Date;
+  /** Stable signer correlationId of THIS send (e.g. withdrawal_<id>). The exact signed hash is looked up by it. */
+  correlationId?: string;
+  /** Explicit signed hash to verify (takes precedence over the signer lookup). */
+  expectedTxHash?: string;
+}
 
 /**
  * Errors that POSITIVELY prove no broadcast happened (validation refusal,
  * signer ceiling, invalid address, insufficient funds at sign time, signer
  * disabled/not configured). Everything else -- timeouts, connection resets,
  * generic BROADCAST_FAILED, in-flight conflicts -- is UNKNOWN: the tx may
- * have landed, so callers must not reverse/roll back on it.
+ * have landed, so callers must not reverse/roll back on it, and must NOT run
+ * amount-matching "discovery" (see below).
  */
 export function isDefiniteNoBroadcast(err: unknown): boolean {
   const e: any = err;
   const code = String(e?.code ?? '');
   const msg = String(e?.message ?? err ?? '');
-  const definiteCodes = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION']);
+  const definiteCodes = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION', 'TX_HASH_ALREADY_RECORDED']);
   if (definiteCodes.has(code)) return true;
   if (e?.status === 400 && code !== 'BROADCAST_FAILED') return true;
   return /requires SIGNER_ENABLED|WALLET_MASTER_SECRET not configured|SIGNER_URL is not configured|Invalid destination|exceeds signer per-send|Insufficient funds|did not return a real on-chain tx hash|escrow release requires/i.test(msg);
 }
 
-async function rpcJson(url: string, method: string, params: unknown): Promise<any> {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-  if (!r.ok) throw new Error('RPC HTTP ' + r.status);
-  return ((await r.json()) as any)?.result;
-}
-
-async function discoverEvm(a: DiscoverArgs): Promise<string | null> {
-  const rpc = rpcUrlFor(a.network); if (!rpc) return null;
-  const chain = a.network === Network.SEPOLIA ? sepolia : a.network === Network.BSC ? bsc : mainnet;
-  const client = createPublicClient({ chain, transport: http(rpc) });
-  const from = hotAddressForUser(a.userId, a.network, a.asset, 0).toLowerCase();
-  const to = a.toAddress.toLowerCase();
-  const target = parseDecimalToBigInt(a.amount);
-  let latest: bigint;
-  try { latest = await client.getBlockNumber(); } catch { return null; }
-  const elapsedBlocks = Math.ceil((Date.now() - a.after.getTime()) / 3000) + 120;
-  const depth = BigInt(Math.min(5000, Math.max(1200, elapsedBlocks)));
-  const start = latest > depth ? latest - depth : 0n;
-  // Bounded-parallel scan (8 in flight): newest blocks first so the common
-  // case (just-broadcast tx) resolves in the first batch; a full sweep is
-  // still bounded by `depth`.
-  const CONCURRENCY = 8;
-  let cursor = latest;
-  while (cursor >= start) {
-    const batch: bigint[] = [];
-    for (let i = 0; i < CONCURRENCY && cursor >= start; i++, cursor--) batch.push(cursor);
-    const blocks = await Promise.allSettled(batch.map((n) => client.getBlock({ blockNumber: n, includeTransactions: true })));
-    for (const r of blocks) {
-      if (r.status !== 'fulfilled') continue;
-      const block: any = r.value;
-      for (const tx of (block?.transactions ?? []) as any[]) {
-        if (typeof tx === 'string') continue;
-        if (String(tx.from ?? '').toLowerCase() !== from) continue;
-        if (String(tx.to ?? '').toLowerCase() !== to) continue;
-        if (Number(tx.timestamp ?? 0) > 0 && Number(tx.timestamp) * 1000 < a.after.getTime()) continue;
-        try { if (parseDecimalToBigInt(formatUnits(tx.value, 18)) === target) return String(tx.hash); } catch { /* skip */ }
-      }
-    }
-  }
-  return null;
-}
-
-async function discoverBtc(a: DiscoverArgs): Promise<string | null> {
-  const esplora = (env.ESPLORA_API_URL || '').replace(/\/$/, ''); if (!esplora) return null;
-  const from = hotAddressForUser(a.userId, a.network, a.asset, 0);
-  const targetSat = parseDecimalToBigInt(a.amount) / 10n ** 10n;
-  const res = await fetch(esplora + '/address/' + from + '/txs'); if (!res.ok) return null;
-  const txs: any[] = (await res.json()) as any[];
-  for (const t of txs) {
-    const ts = Number(t?.status?.block_time ?? 0) * 1000;
-    if (ts > 0 && ts < a.after.getTime()) continue;
-    const spentFrom = (t.vin ?? []).some((v: any) => v?.prevout?.scriptpubkey_address === from);
-    if (!spentFrom) continue;
-    const paid = (t.vout ?? []).filter((v: any) => v?.scriptpubkey_address === a.toAddress).reduce((acc: bigint, v: any) => acc + BigInt(v.value ?? 0), 0n);
-    if (paid === targetSat && paid > 0n) return String(t.txid);
-  }
-  return null;
-}
-
-async function discoverSolana(a: DiscoverArgs): Promise<string | null> {
-  const rpc = rpcUrlFor(a.network); if (!rpc) return null;
-  const from = hotAddressForUser(a.userId, a.network, a.asset, 0);
-  const targetLamports = parseDecimalToBigInt(a.amount) / 10n ** 9n;
-  const sigs = (await rpcJson(rpc, 'getSignaturesForAddress', [from, { limit: 50 }])) ?? [];
-  for (const s of sigs) {
-    if (s?.err != null) continue;
-    if (Number(s?.blockTime ?? 0) > 0 && Number(s.blockTime) * 1000 < a.after.getTime()) continue;
-    const tx = await rpcJson(rpc, 'getTransaction', [s.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]).catch(() => null);
-    if (!tx || tx.meta?.err != null) continue;
-    const ixs = [...(tx.transaction?.message?.instructions ?? []), ...(tx.meta?.innerInstructions?.flatMap((g: any) => g.instructions ?? []) ?? [])];
-    for (const ix of ixs) {
-      if (ix?.program === 'system' && ix?.parsed?.type === 'transfer' && String(ix.parsed.info.destination ?? '') === a.toAddress && BigInt(ix.parsed.info.lamports ?? 0) === targetLamports) return String(s.signature);
-    }
-  }
-  return null;
-}
-
-async function discoverXrp(a: DiscoverArgs): Promise<string | null> {
-  const rpc = rpcUrlFor(a.network); if (!rpc) return null;
-  const from = hotAddressForUser(a.userId, a.network, a.asset, 0);
-  const targetDrops = parseDecimalToBigInt(a.amount) / 10n ** 12n;
-  const txs = (await rpcJson(rpc, 'account_tx', [{ account: from, limit: 100, forward: false }]))?.transactions ?? [];
-  for (const t of txs) {
-    const tx = t?.tx ?? t; const meta = t?.metaData ?? t?.meta ?? {};
-    if (String(meta?.TransactionResult ?? '') !== 'tesSUCCESS') continue;
-    if (String(tx?.Account ?? '') !== from || String(tx?.Destination ?? '') !== a.toAddress) continue;
-    const delivered = meta?.DeliveredAmount;
-    const drops = typeof delivered === 'string' ? BigInt(delivered) : delivered?.value != null ? BigInt(String(delivered.value)) : null;
-    if (drops !== null && drops === targetDrops && drops > 0n) return String(tx.hash);
-  }
-  return null;
-}
-
-async function discoverTron(a: DiscoverArgs): Promise<string | null> {
-  const from = hotAddressForUser(a.userId, a.network, a.asset, 0);
-  const targetSun = parseDecimalToBigInt(a.amount) / 10n ** 12n;
-  let txs: any[] = [];
+/**
+ * Exact-hash verification: re-read THIS transaction on-chain and require the
+ * recipient + amount to match the intended send. This is the ONLY proof a
+ * failed send landed. Matching any transfer with the same sender/recipient/
+ * amount is forbidden: identical legitimate sends are routine (nine 0.1 ETH
+ * pool sweeps, repeat 10 TRX orders), so sweep #1 would "prove" sweeps 2-9
+ * that never happened -- and on Tron the old incoming-transfer scan could
+ * even pass off the user's own deposit as the payout proof.
+ */
+async function verifyExactTxHash(a: DiscoverArgs, txHash: string): Promise<string | null> {
+  const canonical = normalizeTxHash(a.network, txHash);
+  if (await txHashRecordedElsewhere(canonical, a)) return null;
+  let verified: Awaited<ReturnType<typeof chainService.verifyTx>>;
   try {
-    const r = await fetch('https://api.trongrid.io/v1/accounts/' + from + '/transactions?only_to=true&limit=50&min_timestamp=' + a.after.getTime());
-    if (r.ok) txs = (((await r.json()) as any)?.data ?? []) as any[];
-  } catch { return null; }
-  for (const t of txs) {
-    if (String(t?.ret?.[0]?.contractRet ?? '') !== 'SUCCESS') continue;
-    const c = t?.raw_data?.contract?.[0];
-    if (!c || c.type !== 'TransferContract') continue;
-    const val = c.parameter?.value ?? {};
-    const toHex = String(val.to_address ?? '').toLowerCase();
-    if (toHex && a.toAddress.startsWith('41') && toHex !== a.toAddress.toLowerCase()) continue;
-    if (BigInt(val.amount ?? 0) === targetSun && targetSun > 0n) return String(t.txID);
+    verified = await chainService.verifyTx(a.network, canonical, a.asset, a.toAddress);
+  } catch {
+    return null;
   }
-  return null;
-}
-
-async function discoverXmr(a: DiscoverArgs): Promise<string | null> {
-  const url = env.XMR_WALLET_RPC_URL; if (!url) return null;
-  const row = await prisma.depositAddress.findFirst({ where: { userId: a.userId, network: a.network, asset: a.asset, isActive: true } });
-  if (!row) return null;
-  const targetAtomic = parseDecimalToBigInt(a.amount) / 10n ** 6n;
-  const outs = (await rpcJson(url, 'get_transfers', { out: true, pending: true, available: true, failed: false }))?.out ?? [];
-  for (const t of outs) {
-    if (String(t?.address ?? '') !== a.toAddress) continue;
-    const ts = Number(t?.timestamp ?? 0) * 1000;
-    if (ts > 0 && ts < a.after.getTime()) continue;
-    if (BigInt(t?.amount ?? 0) === targetAtomic && targetAtomic > 0n) return String(t.txid);
+  if (verified.txHash !== canonical) return null;
+  const gotTo = a.network === Network.TRON ? normalizeTronAddress(verified.toAddress) : verified.toAddress;
+  const wantTo = a.network === Network.TRON ? normalizeTronAddress(a.toAddress) : a.toAddress;
+  if (gotTo.toLowerCase() !== wantTo.toLowerCase()) return null;
+  try {
+    if (parseDecimalToBigInt(verified.receivedAmount) !== parseDecimalToBigInt(a.amount)) return null;
+  } catch {
+    return null;
   }
-  return null;
+  return canonical;
 }
 
 /**
- * On-chain discovery of an outgoing transfer after a send error/timeout.
- * Every supported chain is covered. Returns the txHash only on an exact
- * from+to+amount match at/after `after`; null means "not found / cannot
- * prove" -- NOT "proven absent". Callers must treat null as unknown
- * (fail closed) unless the original error was a definite no-broadcast.
+ * Never reuse a hash already recorded elsewhere: if this exact txHash is
+ * bound to a different signer correlation, withdrawal, pool payout, or order
+ * release, it cannot also prove THIS send. The caller's own record (implied
+ * by correlationId prefix) is excluded.
+ */
+export async function txHashRecordedElsewhere(canonicalTxHash: string, a: Pick<DiscoverArgs, 'correlationId'>): Promise<boolean> {
+  const corr = a.correlationId ?? '';
+  const signerClash = await prisma.signerBroadcast.findFirst({ where: { txHash: canonicalTxHash, correlationId: { not: corr } }, select: { correlationId: true } }).catch(() => null);
+  if (signerClash) return true;
+  const withdrawalId = corr.startsWith('withdrawal_') ? corr.slice('withdrawal_'.length) : null;
+  const payoutId = corr.startsWith('pool_') && !corr.startsWith('pool_sweep_') ? corr.slice('pool_'.length) : null;
+  const orderId = corr.startsWith('order_release_') ? corr.slice('order_release_'.length) : null;
+  if (await prisma.withdrawal.findFirst({ where: { txHash: canonicalTxHash, ...(withdrawalId ? { id: { not: withdrawalId } } : {}) }, select: { id: true } }).catch(() => null)) return true;
+  if (await prisma.poolPayout.findFirst({ where: { txHash: canonicalTxHash, ...(payoutId ? { id: { not: payoutId } } : {}) }, select: { id: true } }).catch(() => null)) return true;
+  if (await prisma.order.findFirst({ where: { releasedTxHash: canonicalTxHash, ...(orderId ? { id: { not: orderId } } : {}) }, select: { id: true } }).catch(() => null)) return true;
+  return false;
+}
+
+// Per-chain exact-hash dispatch (names retained; no sender/recipient/amount scanning).
+async function discoverEvm(a: DiscoverArgs, txHash: string): Promise<string | null> { return verifyExactTxHash(a, txHash); }
+async function discoverBtc(a: DiscoverArgs, txHash: string): Promise<string | null> { return verifyExactTxHash(a, txHash); }
+async function discoverSolana(a: DiscoverArgs, txHash: string): Promise<string | null> { return verifyExactTxHash(a, txHash); }
+async function discoverXrp(a: DiscoverArgs, txHash: string): Promise<string | null> { return verifyExactTxHash(a, txHash); }
+async function discoverTron(a: DiscoverArgs, txHash: string): Promise<string | null> { return verifyExactTxHash(a, txHash); }
+async function discoverXmr(a: DiscoverArgs, txHash: string): Promise<string | null> {
+  // verifyTx(XMR) only resolves INCOMING wallet transfers; an outgoing sweep
+  // must be proven from the wallet's own out-transfer record for this txid.
+  const url = (env.XMR_WALLET_RPC_URL || '').replace(/\/$/, '');
+  if (!url) return verifyExactTxHash(a, txHash);
+  try {
+    const canonical = normalizeTxHash(a.network, txHash);
+    if (await txHashRecordedElsewhere(canonical, a)) return null;
+    const targetAtomic = parseDecimalToBigInt(a.amount) / 10n ** 6n;
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_transfer_by_txid', params: { txid: canonical } }) });
+    if (!r.ok) return null;
+    const transfers: any[] = ((await r.json()) as any)?.result?.transfers ?? [];
+    const out = transfers.find((t) => t?.type === 'out' && !t?.double_spend_seen && String(t?.address ?? '') === a.toAddress && BigInt(t?.amount ?? 0) === targetAtomic && targetAtomic > 0n);
+    return out ? canonical : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Post-error proof that a send landed, by EXACT hash only:
+ *  1. the signed hash persisted by the signer BEFORE broadcast for this
+ *     caller's correlationId (or an explicit expectedTxHash), then
+ *  2. on-chain verification of that exact transaction (recipient + amount),
+ *  3. refused if the hash is already recorded for a different send.
+ * No hash (signer never signed / definite refusal) -> null: fail closed.
+ * Amount/sender/recipient matching is deliberately NOT a fallback.
  */
 export async function discoverOutgoingTx(a: DiscoverArgs): Promise<string | null> {
   try {
-    if (a.network === Network.SEPOLIA || a.network === Network.ETHEREUM || a.network === Network.BSC) return await discoverEvm(a);
-    if (a.network === Network.BITCOIN) return await discoverBtc(a);
-    if (a.network === Network.SOLANA || a.network === Network.SOLANA_DEVNET) return await discoverSolana(a);
-    if (a.network === Network.XRP) return await discoverXrp(a);
-    if (a.network === Network.TRON) return await discoverTron(a);
-    if (a.network === Network.MONERO) return await discoverXmr(a);
+    let txHash: string | null = a.expectedTxHash ?? null;
+    if (!txHash && a.correlationId && env.SIGNER_ENABLED && env.SIGNER_URL) {
+      const row = await lookupBroadcastRemote(a.correlationId);
+      txHash = row?.txHash ?? null;
+    }
+    if (!txHash) return null;
+    if (a.network === Network.SEPOLIA || a.network === Network.ETHEREUM || a.network === Network.BSC) return await discoverEvm(a, txHash);
+    if (a.network === Network.BITCOIN) return await discoverBtc(a, txHash);
+    if (a.network === Network.SOLANA || a.network === Network.SOLANA_DEVNET) return await discoverSolana(a, txHash);
+    if (a.network === Network.XRP) return await discoverXrp(a, txHash);
+    if (a.network === Network.TRON) return await discoverTron(a, txHash);
+    if (a.network === Network.MONERO) return await discoverXmr(a, txHash);
   } catch { return null; }
   return null;
 }

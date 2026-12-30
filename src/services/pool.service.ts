@@ -9,13 +9,14 @@ import { poolDenominations, poolAccountName, requiredConfirmations, explorerTxUr
 import { parseDecimalToBigInt, bigintToDecimalString } from '../utils/money.js';
 import { canonicalAmount, amountsEqual, shuffleIds, debitExact } from '../utils/poolMath.mjs';
 import { encryptField } from '../utils/cryptoField.js';
-import { ledgerBalanceBigInt } from '../utils/ledger.js';
+import { ledgerBalanceBigInt, lockWalletAccountTx } from '../utils/ledger.js';
 import { screenAddress } from '../utils/screen.js';
 import { auditLog } from '../utils/audit.js';
 import { isValidAddressForNetwork, normalizeEvmAddress } from '../utils/address.js';
 import { decryptTotpSecret, verifyTotpCode } from '../utils/totp.js';
 import { checkWithdrawalCaps, usdValueScaled } from '../utils/withdrawalCaps.js';
 import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '../utils/errors.js';
+import { normalizeTxHash, solanaCreditRecordedOnSiblingNetwork } from '../utils/txHash.js';
 
 /**
  * Custodial fixed-denomination privacy pool (NOT a trustless mixer).
@@ -133,9 +134,18 @@ export async function mintPoolNoteTx(tx: Prisma.TransactionClient, a: { userId: 
 }
 
 export async function creditPoolDepositTx(tx: Prisma.TransactionClient, a: { intentId: string; userId: string; txHash: string; network: Network; asset: AssetCode; receivedAmount: string; confirmations: number }) {
+  // Canonical hash only: callers pass VerifiedTx.txHash, and this re-normalisation
+  // keeps the pool-deposit idempotency key identical for case variants regardless.
+  a = { ...a, txHash: normalizeTxHash(a.network, a.txHash) };
+  const intentRow = await tx.depositIntent.findUnique({ where: { id: a.intentId }, select: { status: true } });
+  if (!intentRow || (intentRow.status !== DepositStatus.PENDING && intentRow.status !== DepositStatus.CONFIRMING)) throw new ValidationError('Deposit intent is not creditable (status ' + (intentRow?.status ?? 'missing') + '); expected PENDING or CONFIRMING');
   const denom = canonicalAmount(a.receivedAmount);
   const existing = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-deposit:' + a.network + ':' + a.txHash } });
   if (existing) return { duplicate: true };
+  // Mint-side double-credit guard (defence in depth, independent of callers):
+  // SOLANA/SOLANA_DEVNET share signatures, so refuse when this signature
+  // already credited (either prefix) on the sibling network.
+  if (await solanaCreditRecordedOnSiblingNetwork(tx, a.network, a.txHash)) return { duplicate: true };
   const account = poolAccountName(a.network, a.asset, denom);
   await claimBucket(tx, account);
   await ledgerTx(tx, { userId: a.userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'deposit:' + a.txHash, amount: denom, asset: a.asset, network: a.network, txRef: a.txHash, idem: 'pool-deposit:' + a.network + ':' + a.txHash, memo: 'pool deposit credit (fixed denomination)' });
@@ -208,9 +218,8 @@ export class PoolService {
         if (!note || note.userId !== userId) throw new ValidationError('idempotencyKey already used by another account');
         return { duplicate: true as const, note };
       }
-      const acct = await tx.walletAccount.upsert({ where: { userId }, update: {}, create: { userId } });
-      const wc = await tx.walletAccount.updateMany({ where: { id: acct.id, version: acct.version, status: 'ACTIVE' }, data: { version: { increment: 1 } } });
-      if (wc.count === 0) throw new ConflictError('Concurrent wallet operation - please retry');
+      await tx.walletAccount.upsert({ where: { userId }, update: {}, create: { userId } });
+      await lockWalletAccountTx(tx, userId);
       const bal = await walletBalanceTx(tx, userId, input.network, input.asset);
       if (bal < parseDecimalToBigInt(denom)) throw new ValidationError('Insufficient balance: have ' + bigintToDecimalString(bal) + ' need ' + denom);
       await claimBucket(tx, account);
@@ -272,7 +281,12 @@ export class PoolService {
       txHash = sent.txHash;
     } catch (e: any) {
       const reason = e instanceof Error ? e.message : String(e);
-      const discovered = await walletService.discoverOutgoingTx({ userId: note0.userId, network: note0.network, asset: note0.asset, amount, toAddress: poolAddress, after: new Date(Date.now() - 10 * 60 * 1000) }).catch(() => null);
+      // Definite refusal (incl. insufficient funds on sweeps 2-9 of a mixed
+      // withdrawal): NEVER run discovery -- sweep 1's identical transfer must
+      // not prove this sweep. Unknown errors prove only via THIS sweep's
+      // signer-recorded exact hash (correlationId pool_sweep_<noteId>).
+      const definiteSweep = walletService.isDefiniteNoBroadcast(e);
+      const discovered = definiteSweep ? null : await walletService.discoverOutgoingTx({ userId: note0.userId, network: note0.network, asset: note0.asset, amount, toAddress: poolAddress, after: new Date(Date.now() - 10 * 60 * 1000), correlationId: 'pool_sweep_' + noteId }).catch(() => null);
       if (!discovered) {
         // Fail closed like withdrawals/releases: "not found" (or an
         // unsupported chain) does not prove the sweep didn't land.
@@ -480,6 +494,17 @@ export class PoolService {
     }
     if (env.CHAIN_PROVIDER !== 'real' || !env.SIGNER_ENABLED) {
       throw new Error('Pool broadcast requires CHAIN_PROVIDER=real and SIGNER_ENABLED=true');
+    }
+    // Retry after an ambiguous failure: prove THIS payout by its signer-recorded
+    // exact hash before any re-send (never by a look-alike identical payout).
+    if (env.SIGNER_ENABLED) {
+      const discovered = await walletService.discoverOutgoingTx({ userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: p.denomination.toString(), toAddress: p.toAddress, after: p.broadcastAt ?? p.createdAt, correlationId: "pool_" + payoutId }).catch(() => null);
+      if (discovered) {
+        await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED', txHash: discovered, broadcastAt: p.broadcastAt ?? new Date() } });
+        await prisma.$transaction(async (tx) => { if (p.withdrawalId) await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
+        await this.maybeSettleBatch(p.batchId);
+        return { txHash: discovered, duplicate: true };
+      }
     }
     const txHash = await sendFromUserWallet({ fromUserId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: p.denomination.toString(), toAddress: p.toAddress, correlationId: "pool_" + payoutId });
     await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED', txHash, broadcastAt: p.broadcastAt ?? new Date() } });

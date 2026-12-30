@@ -49,6 +49,36 @@ export function explorerTxUrl(n: Network, txHash: string): string {
   return (base[n]??'') + txHash + (n===Network.SOLANA_DEVNET ? '?cluster=devnet' : n===Network.SOLANA ? '?cluster=mainnet-beta' : '');
 }
 export function rpcUrlFor(n: Network): string|undefined {
-  return ({ SEPOLIA: env.SEPOLIA_RPC_URL, ETHEREUM: env.ETH_RPC_URL, BSC: env.BSC_RPC_URL, TRON: env.TRON_RPC_URL, BITCOIN: env.BTC_RPC_URL, SOLANA: env.SOLANA_RPC_URL, SOLANA_DEVNET: env.SOLANA_RPC_URL, XRP: env.XRP_RPC_URL, MONERO: env.XMR_RPC_URL } as Record<Network,string|undefined>)[n];
+  // SOLANA and SOLANA_DEVNET have SEPARATE RPC URLs: sharing one URL let a
+  // single-cluster RPC verify the same signature for both networks.
+  // Never fall back to the other network's URL (or CHAIN_RPC_URL): if a
+  // Solana RPC is unset, that network simply cannot verify/broadcast.
+  return ({ SEPOLIA: env.SEPOLIA_RPC_URL, ETHEREUM: env.ETH_RPC_URL, BSC: env.BSC_RPC_URL, TRON: env.TRON_RPC_URL, BITCOIN: env.BTC_RPC_URL, SOLANA: env.SOLANA_RPC_URL, SOLANA_DEVNET: env.SOLANA_DEVNET_RPC_URL, XRP: env.XRP_RPC_URL, MONERO: env.XMR_RPC_URL } as Record<Network,string|undefined>)[n];
 }
+
+/**
+ * True when a configured Solana RPC would serve BOTH networks from one
+ * URL (same URL after trailing-slash normalisation). env validation refuses
+ * this at startup; this predicate is the runtime back-stop and unit-test
+ * surface for the double-credit configuration.
+ */
+export function solanaRpcUrlsCollide(): boolean {
+  const a = (env.SOLANA_RPC_URL || '').trim().replace(/\/+$/, '');
+  const b = (env.SOLANA_DEVNET_RPC_URL || '').trim().replace(/\/+$/, '');
+  return !!a && a === b;
+}
+/**
+ * Solana cluster identity = genesis hash (getGenesisHash). SOLANA and
+ * SOLANA_DEVNET derive identical addresses and share the signature space,
+ * so the ONLY binding between a tx and its claimed network is which cluster
+ * the verifying RPC belongs to. Verification (and signer broadcasts) must
+ * pin the RPC's genesis hash to the claimed network and refuse on mismatch:
+ * a devnet tx then cannot mint SOLANA (mainnet) balance, and vice versa.
+ * Values confirmed against the public RPCs (api.mainnet-beta / api.devnet).
+ */
+export const SOLANA_GENESIS_HASHES: Partial<Record<Network, string>> = {
+  [Network.SOLANA]: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
+  [Network.SOLANA_DEVNET]: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+};
+
 // (Token contract configuration was removed: token assets are unsupported by design.)
