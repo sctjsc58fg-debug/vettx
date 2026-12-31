@@ -10,7 +10,7 @@
 //    unique per intent (DepositIntent @@unique(network,txHash) + ledger idempotency),
 //    so a single deposit can never credit two intents.
 // 3) Pool (mixer) deposits to the shared pool address match each intent's
-//    UNIQUE tagged exact amount (denomination + micro-offset assigned at
+//    UNIQUE tagged exact amount (denomination + capped tag assigned at
 //    intent creation). FIFO-by-denomination among strangers is NOT safe:
 //    opening an intent is free, so the earliest open intent for a
 //    denomination must never collect another depositor's payment.

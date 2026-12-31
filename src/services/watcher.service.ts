@@ -78,6 +78,19 @@ export class DepositWatcher {
     const { jobService } = await import('./job.service.js');
     await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t }, 'scan:' + t.network + ':' + t.txHash);
   }
+  /**
+   * Re-drive CONFIRMING intents from the DB (credited once their tx crosses
+   * the confirmation threshold). Runs on the watcher tick so a below-
+   * threshold EVM deposit credits within one scan interval even if its
+   * scan job was lost; the reconciler sweep is the slower backstop.
+   */
+  async redriveConfirming(): Promise<number> {
+    try {
+      const { EscrowService } = await import('./escrow.service.js');
+      const r = await new EscrowService().sweepConfirmingDeposits(100);
+      return r.credited + r.failed;
+    } catch { return 0; }
+  }
   async scanAll(): Promise<number> {
     if (env.CHAIN_PROVIDER !== 'real') return 0;
     let n = 0;
@@ -88,6 +101,10 @@ export class DepositWatcher {
     try { n += await this.scanXrp(); } catch {}
     try { n += await this.scanXmr(); } catch {}
     try { n += await this.scanTron(); } catch {}
+    // Process freshly enqueued scan transfers promptly (worker role), then
+    // re-drive any CONFIRMING rows the cursor has already passed.
+    try { const { jobService } = await import('./job.service.js'); await jobService.drain(50); } catch {}
+    try { n += await this.redriveConfirming(); } catch {}
     return n;
   }
   async scanSolana(): Promise<number> {

@@ -25,6 +25,7 @@ export async function escrowRoutes(app:FastifyInstance):Promise<void> {
   app.post('/deposit-address',{preHandler:[authenticate,...([] as never[]),validate(depositAddressSchema)],...escrowRate}, async(req,res)=>{ /*delegate*/ return c.depositAddress(req as never,res as never); });
   app.post('/payout-address',{preHandler:[authenticate,validate(payoutAddressSchema)],...moneyRate}, async(req,res)=>c.payoutAddress(req as never,res as never));
   app.post('/orders/:id/setup',{preHandler:[authenticate,validate(setupSchema)],...moneyRate}, async(req,res)=>c.setup(req as never,res as never));
+  app.post('/orders/:id/accept-terms',{preHandler:[authenticate,validate(z.object({payoutAddress:z.string().max(128).optional()}).strict())],...moneyRate}, async(req,res)=>c.acceptTerms(req as never,res as never));
   app.post('/orders/:id/payment-details',{preHandler:[authenticate,validate(paymentDetailsSchema)]}, async(req,res)=>c.submitPaymentDetails(req as never,res as never));
   app.get('/orders/:id/payment-details',{preHandler:[authenticate]}, async(req,res)=>c.getPaymentDetails(req as never,res as never));
   app.post('/orders/:id/payment-details/confirm',{preHandler:[authenticate]}, async(req,res)=>c.confirmPaymentDetails(req as never,res as never));

@@ -319,6 +319,13 @@ model Order {
   paymentDetailsConfirmedAt DateTime?
   lockedAmount        Decimal? @db.Decimal(36, 18)
   lockedTxHash        String?
+  // Buyer agreement to seller-proposed escrow terms (set only on buyer accept;
+  // no deposit intent / lock is possible while null). Snapshot of the terms
+  // the buyer agreed to, so later listing edits cannot move the goalposts.
+  buyerAgreedAt      DateTime?
+  buyerAgreedNetwork Network?
+  buyerAgreedAsset   AssetCode?
+  buyerAgreedAmount  Decimal? @db.Decimal(36, 18)
   releasedAt          DateTime?
   releasedTxHash      String?
   reorgFlag           Boolean @default(false)
@@ -451,6 +458,12 @@ model DepositIntent {
   network             Network
   asset               AssetCode
   expectedAmount      Decimal? @db.Decimal(36, 18)
+  // POOL only: the canonical fixed denomination this intent was created for.
+  // expectedAmount is the TAGGED exact amount (denomination + micro-offset);
+  // the minted note MUST use this stored column, never a denomination guessed
+  // from the received amount. Null on TOPUP/order intents and on legacy POOL
+  // intents created before this column (see resolvePoolDenomination legacy path).
+  denomination        Decimal? @db.Decimal(36, 18)
   receivedAmount      Decimal? @db.Decimal(36, 18)
   status              DepositStatus @default(PENDING)
   txHash              String?

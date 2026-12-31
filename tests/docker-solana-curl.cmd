@@ -9,7 +9,7 @@ set COMPOSE=docker compose --env-file .env.soltest -f docker-compose.yml -f dock
 echo === rebuild api/worker/signer with the fix + start stub Solana RPC ===
 %COMPOSE% up -d --build solana-stub api worker signer || exit /b 1
 echo === run curl scenarios inside a curl container on the compose network ===
-docker run --rm --network p2p-marketplace-api_default ^
+docker run --rm --user root --network p2p-marketplace-api_default ^
   -v p2p-marketplace-api_sol_stubdata:/data ^
   -v "%CD%\tests\docker-soltest-inner.sh:/inner.sh:ro" ^
   --entrypoint sh curlimages/curl:8.12.1 /inner.sh %*

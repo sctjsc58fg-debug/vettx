@@ -48,7 +48,7 @@ curl -s "$API/health"; echo
 
 ATTACKER_HEX="41aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 SUF=$(date +%s)
-SIG="SweepFundTopup$SUF"
+SIG=$(printf '%064x' "$SUF") # prod requires TRON 64-hex txHash
 KEY1="sweepfail-$SUF-key1"
 KEY2="sweepfail-$SUF-key2"
 

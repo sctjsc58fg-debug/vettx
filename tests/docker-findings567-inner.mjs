@@ -37,9 +37,11 @@ async function freshCode(userId, secret) {
   await prisma.user.update({ where: { id: userId }, data: { totpLastStep: BigInt(step - 1) } });
   return totpCodeAt(secret, Math.floor(Date.now() / 1000));
 }
+let stubN567 = 0;
+function stubHash567() { stubN567++; return (String(stubN567).padStart(6, '0') + 'abcdef0123456789'.repeat(4)).slice(0, 64); }
 function stubSuccess(suf) {
-  writeFileSync('/data/createtransaction.json', JSON.stringify({ txID: 'StubCreate' + suf, raw_data_hex: 'deadbeefcafebabe00112233445566778899aabbccddeeff' }));
-  writeFileSync('/data/broadcasttransaction.json', JSON.stringify({ result: true, txid: 'StubBroadcastTx' + suf }));
+  writeFileSync('/data/createtransaction.json', JSON.stringify({ txID: stubHash567(), raw_data_hex: 'deadbeefcafebabe00112233445566778899aabbccddeeff' }));
+  writeFileSync('/data/broadcasttransaction.json', JSON.stringify({ result: true, txid: stubHash567() }));
 }
 // Tron hex41 -> base58check (for the blocklisted address pair)
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -63,10 +65,17 @@ try {
   const suf = String(Date.now());
   const pw = 'Str0ng' + suf + 'Passw0rd!';
   note('=== register buyer/seller, enroll buyer TOTP ===');
-  let r = await req('POST', '/api/auth/register', { email: 'f567buyer' + suf + '@example.com', password: pw });
-  const buyerToken = r.json?.data?.accessToken; const buyerId = r.json?.data?.user?.id;
-  r = await req('POST', '/api/auth/register', { email: 'f567seller' + suf + '@example.com', password: pw });
-  const sellerId = r.json?.data?.user?.id; const sellerToken = r.json?.data?.accessToken;
+  const registerLogin = async (email) => {
+    let rr = await req('POST', '/api/auth/register', { email, password: pw });
+    const uid = rr.json?.data?.user?.id;
+    // Stack requires email verification -> no token from register. Verify in DB then login.
+    if (uid) await prisma.user.update({ where: { id: uid }, data: { emailVerifiedAt: new Date() } });
+    if (!rr.json?.data?.accessToken) rr = await req('POST', '/api/auth/login', { email, password: pw });
+    return { token: rr.json?.data?.accessToken, id: rr.json?.data?.user?.id, text: rr.text };
+  };
+  const buyReg = await registerLogin('f567buyer' + suf + '@example.com'); const buyerToken = buyReg.token; const buyerId = buyReg.id;
+  const selReg = await registerLogin('f567seller' + suf + '@example.com'); const sellerId = selReg.id; const sellerToken = selReg.token;
+  let r = { text: buyReg.text + selReg.text };
   check('users registered', !!buyerToken && !!buyerId && !!sellerToken && !!sellerId, r.text);
   r = await req('POST', '/api/auth/2fa/enroll', {}, buyerToken);
   const secret = r.json?.data?.secret;

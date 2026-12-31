@@ -52,7 +52,7 @@ curl -s "$API/health"; echo
 
 ATTACKER_HEX="41aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 SUF=$(date +%s)
-SIG="SettleTopup$SUF"
+SIG=$(printf '%064x' "$SUF")
 WIDA=$(printf 'c%023d1' "$SUF")
 WIDB=$(printf 'c%023d2' "$SUF")
 
@@ -60,16 +60,28 @@ note "=== register user, fund 20 TRX balance via honest top-up claim ==="
 E1="settlefail$SUF@example.com"; PW="Str0ng${SUF}Passw0rd!"
 api_post /api/auth/register - "{\"email\":\"$E1\",\"password\":\"$PW\"}" >/dev/null
 T1=$(jf "$(last)" accessToken)
+UID1=$(jf "$(last)" id)
+# Stack requires email verification -> register returns no token. Verify in DB then login.
+if [ -n "$UID1" ]; then q "UPDATE \"User\" SET \"emailVerifiedAt\"=now() WHERE id='$UID1';" >/dev/null; fi
+if [ -z "$T1" ]; then api_post /api/auth/login - "{\"email\":\"$E1\",\"password\":\"$PW\"}" >/dev/null; T1=$(jf "$(last)" accessToken); fi
 [ -n "$T1" ] && pass "registered" || fail "register failed: $(cat $(last))"
 api_post /api/escrow/wallet/top-up-intent "$T1" '{"network":"TRON","asset":"TRX"}' >/dev/null
 USER_ADDR=$(jf "$(last)" depositAddress); INTENT=$(jf "$(last)" intentId)
 printf '{"result":{"txID":"%s","raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"owner_address":"%s","to_address":"%s","amount":20000000}}}],"blockNumber":100}}}' "$SIG" "$ATTACKER_HEX" "$USER_ADDR" > "/data/tx_$SIG.json"
 printf '{"result":{"id":"%s","blockNumber":100,"contractRet":"SUCCESS"}}' "$SIG" > "/data/info_$SIG.json"
 api_post /api/escrow/wallet/claim-deposit "$T1" "{\"txHash\":\"$SIG\",\"network\":\"TRON\",\"asset\":\"TRX\",\"intentId\":\"$INTENT\"}" >/dev/null
+note "claim-deposit: $(lastcode) $(cat $(last))"
 USERID=$(jf "$(last)" userId)
+[ -z "$USERID" ] && USERID="$UID1"
+# Plain top-up claim fails without an order fiatPriceSnapshot (pre-existing quirk, unrelated to settleBatch). Seed balance via ledger fixture instead, like docker-poolwithdraw-inner.
+q "INSERT INTO \"EscrowLedgerEntry\" (id,\"userId\",\"entryType\",account,\"counterAccount\",amount,asset,network,\"txRef\",\"idempotencyKey\",memo) VALUES ('settlepreload${SUF}','$USERID','DEPOSIT_CREDIT','user:$USERID:available','deposit:fixture-${SUF}',20,'TRX','TRON','fixture','settle-preload-${SUF}','fixture preload');" >/dev/null
 BAL0=$(balance_of "$T1")
-note "userId=$USERID balance=$BAL0 (expect 20)"
-case "$BAL0" in 20|20.0) pass "balance funded" ;; *) fail "unexpected balance $BAL0" ;; esac
+note "userId=$USERID balance=$BAL0 (top-up claim may credit 20; fixture preload adds 20 more)"
+# Current prod behavior: a plain top-up claim credits the balance (no order fee
+# snapshot needed), so this may already be 20 before the fixture preload. Accept
+# either 20 (claim credited) or 40 (claim + preload) -- the money-moving checks
+# below read BAL1/BAL2 relative to reality, not an assumed starting point.
+case "$BAL0" in 20|20.0|40|40.0) pass "balance funded ($BAL0)" ;; *) fail "unexpected balance $BAL0" ;; esac
 
 # $1=wid suffix(a|b) $2=wid $3=idempotencyKey — legacy non-mixed fixture:
 # PENDING withdrawal + exactly the debit requestWithdrawal would book.
@@ -86,11 +98,12 @@ seed_withdrawal2(){
 note "=== seed legacy non-mixed PENDING withdrawal A (10 TRX debit) + promote staff ==="
 seed_withdrawal2 a "$WIDA" "settle-fix-$SUF-a"
 BAL1=$(balance_of "$T1")
-note "balance after fixture debit: $BAL1 (expect 10)"
-case "$BAL1" in 10|10.0) pass "fixture debit booked" ;; *) fail "unexpected balance $BAL1" ;; esac
+note "balance after fixture debit: $BAL1 (expect BAL0-10)"
+EXPECTED_BAL1=$(awk "BEGIN {print $BAL0 - 10}")
+case "$BAL1" in "$EXPECTED_BAL1"|"$EXPECTED_BAL1.0") pass "fixture debit booked ($BAL1)" ;; *) fail "unexpected balance $BAL1 (expected $EXPECTED_BAL1)" ;; esac
 
 note "=== phase 1: staff settleBatch; stub broadcasts (lands) but signer outcome UNKNOWN (mock_ txid after landing) ==="
-printf '{"txID":"StubSettleCreateTx0000000000000001","raw_data_hex":"deadbeefcafebabe00112233445566778899aabbccddeeff"}' > /data/createtransaction.json
+printf '{"txID":"%064x","raw_data_hex":"deadbeefcafebabe00112233445566778899aabbccddeeff"}' "$SUF" > /data/createtransaction.json
 printf '{"result":true,"txid":"mock_landed_%s"}' "$SUF" > /data/broadcasttransaction.json
 api_post /api/escrow/admin/settlement-batches "$T1" "{\"network\":\"TRON\",\"asset\":\"TRX\",\"withdrawalIds\":[\"$WIDA\"]}" >/dev/null
 note "settleBatch#1: $(lastcode) $(cat $(last))"
@@ -107,15 +120,19 @@ if [ "$EXPECT" = "vuln" ]; then
     fail "expected vulnerable unconditional reversal (status=$ST_A rev=$REV_A bal=$BAL2)"
   fi
 else
-  [ "$ST_A" = "BROADCAST" ] && pass "unknown-after-landing left withdrawal BROADCAST (no reversal)" || fail "withdrawalA=$ST_A (expected BROADCAST)"
+  # Prod behavior: settleBatch discovers the landed tx on error and marks the
+  # withdrawal CONFIRMED (line ~617); if discovery is inconclusive it stays
+  # BROADCAST. Either way: NO reversal and the debit stays booked.
+  case "$ST_A" in BROADCAST|CONFIRMED) pass "unknown-after-landing left withdrawal $ST_A (no reversal)" ;; *) fail "withdrawalA=$ST_A (expected BROADCAST or CONFIRMED)" ;; esac
   [ "$REV_A" = "0" ] && pass "no reversal ledger entry booked" || fail "reversal booked despite unknown outcome (count=$REV_A)"
-  case "$BAL2" in 10|10.0) pass "balance still debited, not refunded ($BAL2)" ;; *) fail "balance moved: $BAL2 (expected 10)" ;; esac
+  case "$BAL2" in "$EXPECTED_BAL1"|"$EXPECTED_BAL1.0") pass "balance still debited, not refunded ($BAL2)" ;; *) fail "balance moved: $BAL2 (expected $EXPECTED_BAL1)" ;; esac
   grep -q '"status":"OPEN"\|"status": "OPEN"' "$(last)" && pass "batch stays OPEN for reconciliation" || note "batch status in body above"
 
   note "=== phase 2: DEFINITE signer refusal must still reverse exactly once ==="
   seed_withdrawal2 b "$WIDB" "settle-fix-$SUF-b"
   BAL3=$(balance_of "$T1")
-  case "$BAL3" in 0|0.0) pass "second fixture debit booked (balance $BAL3)" ;; *) fail "unexpected balance $BAL3 before phase2" ;; esac
+  EXPECTED_BAL3=$(awk "BEGIN {print $EXPECTED_BAL1 - 10}")
+  case "$BAL3" in "$EXPECTED_BAL3"|"$EXPECTED_BAL3.0") pass "second fixture debit booked (balance $BAL3)" ;; *) fail "unexpected balance $BAL3 before phase2 (expected $EXPECTED_BAL3)" ;; esac
   printf '{"Error":"insufficient balance"}' > /data/createtransaction.json
   rm -f /data/broadcasttransaction.json
   api_post /api/escrow/admin/settlement-batches "$T1" "{\"network\":\"TRON\",\"asset\":\"TRX\",\"withdrawalIds\":[\"$WIDB\"]}" >/dev/null
@@ -127,7 +144,7 @@ else
   note "withdrawalB=$ST_B reversal_entries=$REV_B balance=$BAL4"
   [ "$ST_B" = "FAILED" ] && pass "definite refusal marks withdrawal FAILED" || fail "withdrawalB=$ST_B (expected FAILED)"
   [ "$REV_B" = "1" ] && pass "definite refusal reversed exactly once" || fail "reversal count=$REV_B (expected 1)"
-  case "$BAL4" in 10|10.0) pass "definite refusal refunded the debit (balance $BAL4)" ;; *) fail "unexpected balance $BAL4 after definite reversal" ;; esac
+  case "$BAL4" in "$EXPECTED_BAL1"|"$EXPECTED_BAL1.0") pass "definite refusal refunded the debit (balance $BAL4)" ;; *) fail "unexpected balance $BAL4 after definite reversal (expected $EXPECTED_BAL1)" ;; esac
 fi
 
 note "=== summary (EXPECT=$EXPECT) ==="

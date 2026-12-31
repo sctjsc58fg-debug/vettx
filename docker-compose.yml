@@ -92,7 +92,8 @@ services:
       TOTP_ENC_KEY: ${TOTP_ENC_KEY:?TOTP_ENC_KEY must be set (64 hex chars)}
       EMAIL_VERIFICATION_REQUIRED: ${EMAIL_VERIFICATION_REQUIRED:-true}
       ESCROW_ENABLED: ${ESCROW_ENABLED:-true}
-      WALLET_MASTER_SECRET: ${WALLET_MASTER_SECRET:-}
+      # Signer isolation: wallet master secret / mnemonic live ONLY in the
+      # signer service. Api + worker derive/broadcast via SIGNER_URL.
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
       PAYMENT_DETAILS_ENC_KEY: ${PAYMENT_DETAILS_ENC_KEY:?PAYMENT_DETAILS_ENC_KEY must be set}
       WEBHOOK_TOLERANCE_SEC: ${WEBHOOK_TOLERANCE_SEC:-300}
@@ -104,7 +105,6 @@ services:
       DEPOSIT_EXPIRY_MINUTES: ${DEPOSIT_EXPIRY_MINUTES:-1440}
       FIAT_EXPIRY_MINUTES: ${FIAT_EXPIRY_MINUTES:-1440}
       CHAIN_PROVIDER: ${CHAIN_PROVIDER:-real}
-      WALLET_MNEMONIC: ${WALLET_MNEMONIC:-}
       SIGNER_ENABLED: ${SIGNER_ENABLED:-true}
       SIGNER_URL: ${SIGNER_URL:-http://signer:8081}
       SIGNER_SHARED_SECRET: ${SIGNER_SHARED_SECRET:?SIGNER_SHARED_SECRET must be set}
@@ -140,7 +140,8 @@ services:
       TOTP_STEP_UP_REQUIRED: ${TOTP_STEP_UP_REQUIRED:-true}
       AUTO_RELEASE_INTERVAL_SEC: ${AUTO_RELEASE_INTERVAL_SEC:-30}
       RECONCILE_INTERVAL_SEC: ${RECONCILE_INTERVAL_SEC:-300}
-      RECONCILE_STUCK_MINUTES: ${RECONCILE_STUCK_MINUTES:-5}
+      RECONCILE_STUCK_MINUTES: ${RECONCILE_STUCK_MINUTES:-1440}
+      DEPOSIT_CONFIRMING_TIMEOUT_MINUTES: ${DEPOSIT_CONFIRMING_TIMEOUT_MINUTES:-1440}
       # Multi-instance: Redis (rate-limit store, discussion, BullMQ transport) + worker role split.
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       DISCUSSION_STORE: ${DISCUSSION_STORE:-redis}
@@ -153,6 +154,18 @@ services:
       EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
       EVM_GAS_BUFFER_PCT: ${EVM_GAS_BUFFER_PCT:-20}
       BTC_MAX_FEE_SAT_VBYTE: ${BTC_MAX_FEE_SAT_VBYTE:-0}
+      # Native-asset gas budget per on-chain send (sweeps, pool payouts,
+      # escrow payout + fee legs). 0 = sends may be underfunded by design.
+      GAS_RESERVE_DEFAULT: ${GAS_RESERVE_DEFAULT:-0}
+      GAS_RESERVE_BTC: ${GAS_RESERVE_BTC:-0.0005}
+      GAS_RESERVE_ETH: ${GAS_RESERVE_ETH:-0.005}
+      GAS_RESERVE_BNB: ${GAS_RESERVE_BNB:-0.005}
+      GAS_RESERVE_SOL: ${GAS_RESERVE_SOL:-0.01}
+      GAS_RESERVE_TRX: ${GAS_RESERVE_TRX:-5}
+      GAS_RESERVE_XRP: ${GAS_RESERVE_XRP:-0.1}
+      GAS_RESERVE_XMR: ${GAS_RESERVE_XMR:-0.01}
+      # USD withdrawal caps fail closed without a price table (see withdrawalCaps.ts)
+      ASSET_USD_PRICES_JSON: '{"TRX":0.1,"BTC":100000,"ETH":3000}'
     depends_on:
       signer:
         condition: service_started
@@ -188,6 +201,16 @@ services:
       SIGNER_PORT: 8081
       SIGNER_SHARED_SECRET: ${SIGNER_SHARED_SECRET:?SIGNER_SHARED_SECRET must be set}
       SIGNER_MAX_SEND_AMOUNT: ${SIGNER_MAX_SEND_AMOUNT:-100000}
+      # Per-asset ceilings (asset units); SIGNER_MAX_SEND_<ASSET> wins over
+      # the global fallback in the signer. Without these the global default
+      # (100,000 of ANY asset) applies -- e.g. 100,000 BTC in one send.
+      SIGNER_MAX_SEND_BTC: ${SIGNER_MAX_SEND_BTC:-2}
+      SIGNER_MAX_SEND_ETH: ${SIGNER_MAX_SEND_ETH:-50}
+      SIGNER_MAX_SEND_BNB: ${SIGNER_MAX_SEND_BNB:-200}
+      SIGNER_MAX_SEND_SOL: ${SIGNER_MAX_SEND_SOL:-500}
+      SIGNER_MAX_SEND_TRX: ${SIGNER_MAX_SEND_TRX:-100000}
+      SIGNER_MAX_SEND_XRP: ${SIGNER_MAX_SEND_XRP:-50000}
+      SIGNER_MAX_SEND_XMR: ${SIGNER_MAX_SEND_XMR:-50}
       WALLET_MASTER_SECRET: ${WALLET_MASTER_SECRET:?WALLET_MASTER_SECRET must be set on signer}
       WALLET_MNEMONIC: ${WALLET_MNEMONIC:-}
       BTC_NETWORK: ${BTC_NETWORK:-mainnet}
@@ -222,6 +245,18 @@ services:
       EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
       EVM_GAS_BUFFER_PCT: ${EVM_GAS_BUFFER_PCT:-20}
       BTC_MAX_FEE_SAT_VBYTE: ${BTC_MAX_FEE_SAT_VBYTE:-0}
+      # Native-asset gas budget per on-chain send (sweeps, pool payouts,
+      # escrow payout + fee legs). 0 = sends may be underfunded by design.
+      GAS_RESERVE_DEFAULT: ${GAS_RESERVE_DEFAULT:-0}
+      GAS_RESERVE_BTC: ${GAS_RESERVE_BTC:-0.0005}
+      GAS_RESERVE_ETH: ${GAS_RESERVE_ETH:-0.005}
+      GAS_RESERVE_BNB: ${GAS_RESERVE_BNB:-0.005}
+      GAS_RESERVE_SOL: ${GAS_RESERVE_SOL:-0.01}
+      GAS_RESERVE_TRX: ${GAS_RESERVE_TRX:-5}
+      GAS_RESERVE_XRP: ${GAS_RESERVE_XRP:-0.1}
+      GAS_RESERVE_XMR: ${GAS_RESERVE_XMR:-0.01}
+      # USD withdrawal caps fail closed without a price table (see withdrawalCaps.ts)
+      ASSET_USD_PRICES_JSON: '{"TRX":0.1,"BTC":100000,"ETH":3000}'
     # NO ports published
     healthcheck:
       disable: true
@@ -254,7 +289,8 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN must be set (comma-separated https origins)}
       TOTP_ENC_KEY: ${TOTP_ENC_KEY:?TOTP_ENC_KEY must be set (64 hex chars)}
       ESCROW_ENABLED: ${ESCROW_ENABLED:-true}
-      WALLET_MASTER_SECRET: ${WALLET_MASTER_SECRET:-}
+      # Signer isolation: wallet master secret / mnemonic live ONLY in the
+      # signer service. Api + worker derive/broadcast via SIGNER_URL.
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
       PAYMENT_DETAILS_ENC_KEY: ${PAYMENT_DETAILS_ENC_KEY:?PAYMENT_DETAILS_ENC_KEY must be set}
       ESCROW_FEE_BPS: ${ESCROW_FEE_BPS:-100}
@@ -296,7 +332,8 @@ services:
       FIAT_EXPIRY_MINUTES: ${FIAT_EXPIRY_MINUTES:-1440}
       DEPOSIT_EXPIRY_MINUTES: ${DEPOSIT_EXPIRY_MINUTES:-1440}
       RECONCILE_INTERVAL_SEC: ${RECONCILE_INTERVAL_SEC:-300}
-      RECONCILE_STUCK_MINUTES: ${RECONCILE_STUCK_MINUTES:-5}
+      RECONCILE_STUCK_MINUTES: ${RECONCILE_STUCK_MINUTES:-1440}
+      DEPOSIT_CONFIRMING_TIMEOUT_MINUTES: ${DEPOSIT_CONFIRMING_TIMEOUT_MINUTES:-1440}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       DISCUSSION_STORE: ${DISCUSSION_STORE:-redis}
       DISCUSSION_TTL_SEC: ${DISCUSSION_TTL_SEC:-604800}
@@ -306,6 +343,18 @@ services:
       EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
       EVM_GAS_BUFFER_PCT: ${EVM_GAS_BUFFER_PCT:-20}
       BTC_MAX_FEE_SAT_VBYTE: ${BTC_MAX_FEE_SAT_VBYTE:-0}
+      # Native-asset gas budget per on-chain send (sweeps, pool payouts,
+      # escrow payout + fee legs). 0 = sends may be underfunded by design.
+      GAS_RESERVE_DEFAULT: ${GAS_RESERVE_DEFAULT:-0}
+      GAS_RESERVE_BTC: ${GAS_RESERVE_BTC:-0.0005}
+      GAS_RESERVE_ETH: ${GAS_RESERVE_ETH:-0.005}
+      GAS_RESERVE_BNB: ${GAS_RESERVE_BNB:-0.005}
+      GAS_RESERVE_SOL: ${GAS_RESERVE_SOL:-0.01}
+      GAS_RESERVE_TRX: ${GAS_RESERVE_TRX:-5}
+      GAS_RESERVE_XRP: ${GAS_RESERVE_XRP:-0.1}
+      GAS_RESERVE_XMR: ${GAS_RESERVE_XMR:-0.01}
+      # USD withdrawal caps fail closed without a price table (see withdrawalCaps.ts)
+      ASSET_USD_PRICES_JSON: '{"TRX":0.1,"BTC":100000,"ETH":3000}'
     depends_on:
       signer:
         condition: service_started

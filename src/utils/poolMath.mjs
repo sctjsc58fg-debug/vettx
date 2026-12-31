@@ -73,7 +73,123 @@ export function ledgerBalance(rows, account) {
   return bal;
 }
 
+/** Platform fee tiers (mirror of src/utils/money.ts platformFeeTierBps). */
+export function platformFeeTierBps(fiatValue) {
+  if (fiatValue == null || String(fiatValue).trim() === '') throw new Error('platformFeeTierBps: fiat value required (missing fiatPriceSnapshot)');
+  const v = parseDecimalToBigInt(String(fiatValue));
+  if (v <= 0n) throw new Error('platformFeeTierBps: fiat value must be positive');
+  if (v < 100n * SCALE) return 200;
+  if (v < 1000n * SCALE) return 150;
+  return 100;
+}
+export function tieredFeeAmount(grossCryptoAmount, fiatValue) {
+  if (fiatValue == null || String(fiatValue).trim() === '') throw new Error('tieredFeeAmount: no fiat value (fiatPriceSnapshot missing); refusing to treat crypto amount as USD');
+  const a = parseDecimalToBigInt(String(grossCryptoAmount));
+  return bigintToDecimalString((a * BigInt(platformFeeTierBps(String(fiatValue)))) / 10000n);
+}
+/** Gas reserve helpers (mirror of src/utils/money.ts). */
+export function gasReserveFor(asset, envLike) {
+  const raw = envLike['GAS_RESERVE_' + asset] ?? envLike['GAS_RESERVE_DEFAULT'] ?? '0';
+  try { const v = parseDecimalToBigInt(String(raw)); return v > 0n ? v : 0n; } catch { return 0n; }
+}
+export function canAffordWithGas(balance, amount, reserve) { return balance >= amount + reserve; }
+export function spendableAfterGas(balance, reserve) { const v = balance - reserve; return v > 0n ? v : 0n; }
+
 /** Debit one exact denomination. Returns null when the pool would go negative. */
+/**
+ * Pool deposit tag (the uniqueness offset added to a denomination so two
+ * open intents on the shared pool address never share an exact amount).
+ *
+ * The tag is scaled to the ASSET and CAPPED: the window is 1/10 of the
+ * smallest listed denomination for that network+asset, regardless of how
+ * many intents have ever been created. It is NOT a fixed <1 whole coin
+ * (the old k * 10^12 scheme): with denominations as small as 0.001 BTC a
+ * counter k of ~1000 already asked the depositor for ~0.002 BTC for a
+ * 0.001 BTC note, and k grows with every intent anyone creates.
+ * Windows: BTC 0.0001, ETH/BNB 0.001, SOL/XMR 0.01, TRX/XRP 1.
+ * The tag step is one on-chain atomic unit (see poolTagStep), so the
+ * number of distinct tags in the window is window/step (BTC: 10,000).
+ * Callers wrap their sequence into that slot count and fail closed when
+ * every slot is held by an open intent instead of growing the tag.
+ *
+ * @deprecated Legacy <1-whole-unit bound, kept only for reference; the
+ * resolver and intent creation now use poolTagWindow(denominations).
+ */
+export const POOL_TAG_WINDOW = 10n ** 18n;
+/** Tag window (scaled bigint) for a denomination list: smallest tier / 10. */
+export function poolTagWindow(denominations) {
+  const bigs = (denominations ?? []).map((d) => { try { return parseDecimalToBigInt(d); } catch { return null; } }).filter((b) => b != null && b > 0n);
+  if (!bigs.length) return null;
+  const smallest = bigs.reduce((a, b) => (b < a ? b : a));
+  return smallest / 10n;
+}
+/** One atomic on-chain unit per asset, at 10^18 scale (BTC sat, ETH wei, SOL lamport, TRX sun, XRP drop, XMR piconero). */
+const ATOMIC_STEP = {
+  BTC: 10n ** 10n, // 1e-8
+  ETH: 1n, // wei
+  BNB: 1n, // wei
+  SOL: 10n ** 9n, // 1e-9
+  TRX: 10n ** 12n, // 1e-6
+  XRP: 10n ** 12n, // 1e-6
+  XMR: 10n ** 6n, // 1e-12
+};
+export function poolTagStep(asset) {
+  return ATOMIC_STEP[String(asset)] ?? null;
+}
+/** Number of distinct tag slots in the window at one atomic unit per step. */
+export function poolTagSlots(denominations, asset) {
+  const win = poolTagWindow(denominations);
+  const step = poolTagStep(asset);
+  if (win == null || step == null || step <= 0n) return 0n;
+  return win / step;
+}
+/**
+ * Resolve the canonical denomination for a POOL deposit of received against
+ * intent: { denomination, expectedAmount }. The minted note's denomination
+ * comes from the intent, NEVER from the first configured denomination within
+ * 1 unit below the received amount: when denominations sit <1 apart (BTC
+ * 0.001/0.01/0.1, ETH 0.01/0.1/1, SOL/BNB/XMR 0.1/1/10) a 0.1 BTC tagged deposit
+ * also lies within 1 unit above 0.001, so first-match minted 0.001 for 0.1.
+ * 1) Stored intent.denomination (authoritative): tagged amount must equal
+ *    expectedAmount, lie in [denomination, denomination+window) where the
+ *    window is the capped asset-scaled tag window, and be listed.
+ * 2) Legacy (no stored denomination): unique listed denomination in window;
+ *    ambiguous legacy intents fail closed (null) instead of guessing.
+ */
+export function resolvePoolDenomination(intent, receivedAmount, denominations) {
+  if (!intent) return null;
+  let received;
+  try { received = parseDecimalToBigInt(receivedAmount); } catch { return null; }
+  const listed = (denominations ?? []).map((d) => { try { return { raw: String(d), big: parseDecimalToBigInt(d) }; } catch { return null; } }).filter(Boolean);
+  const listedBig = new Set(listed.map((d) => d.big.toString()));
+  // Capped, asset-scaled tag window (smallest tier / 10). An offset at or
+  // beyond it is NOT one of our tags -- e.g. a 0.001 BTC intent whose old
+  // unbounded counter had pushed the ask to ~0.002 BTC can no longer be
+  // credited as that note; open intents created under the old scheme fail
+  // closed here instead of minting against an inflated ask.
+  const window = poolTagWindow(denominations);
+  const exp = intent.expectedAmount != null ? String(intent.expectedAmount) : null;
+  if (exp != null) {
+    let expBig;
+    try { expBig = parseDecimalToBigInt(exp); } catch { return null; }
+    if (expBig !== received) return null;
+  }
+  const stored = intent.denomination != null ? String(intent.denomination) : null;
+  if (stored) {
+    let denomBig;
+    try { denomBig = parseDecimalToBigInt(stored); } catch { return null; }
+    const offset = received - denomBig;
+    if (offset < 0n) return null;
+    if (window != null ? offset >= window : offset >= POOL_TAG_WINDOW) return null;
+    if (listed.length && !listedBig.has(denomBig.toString())) return null;
+    return { denomination: bigintToDecimalString(denomBig), expectedAmount: exp };
+  }
+  if (!listed.length || window == null || exp == null) return null;
+  const fits = listed.filter((d) => received >= d.big && received - d.big < window);
+  if (fits.length !== 1) return null;
+  return { denomination: fits[0].raw, expectedAmount: exp };
+}
+
 export function debitExact(balance, denomination) {
   const d = parseDecimalToBigInt(denomination);
   if (d <= 0n) return null;

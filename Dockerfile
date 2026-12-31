@@ -36,6 +36,7 @@ COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/src/utils/poolMath.mjs ./dist/utils/poolMath.mjs
+COPY --from=builder /app/src/utils/xrpWallet.mjs ./dist/utils/xrpWallet.mjs
 COPY prisma ./prisma
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY scripts/*.mjs ./scripts/

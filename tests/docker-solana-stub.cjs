@@ -26,6 +26,7 @@ const server=http.createServer((req,res)=>{
       const s=readJson('/stubdata/sigs.json')||{};
       return send(res,{jsonrpc:'2.0',id,result:s[addr]||[]});
     }
+    if(m.method==='getGenesisHash') return send(res,{jsonrpc:'2.0',id,result:process.env.SOLANA_STUB_GENESIS||'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'});
     if(m.method==='getBalance') return send(res,{jsonrpc:'2.0',id,result:{context:{slot:1},value:100000000000}});
     if(m.method==='getHealth') return send(res,{jsonrpc:'2.0',id,result:'ok'});
     return send(res,{jsonrpc:'2.0',id,result:null});

@@ -37,12 +37,25 @@ build_tx(){
 }
 set_sigs(){ printf '%s' "$1" > /data/sigs.json; }
 
-ATTACKER="AttackerWallet1111111111111111111111111"
+ATTACKER="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA11111111111" # 43-char base58-looking address
 OTHER="OtherWallet22222222222222222222222222222"
-SIG_EXPLOIT="ExploitSig1111111111111111111111111111111111111111111111111"
-SIG_HONEST_POOL="HonestPoolSig2222222222222222222222222222222222222222222"
-SIG_TOPUP_OK="TopupOkSig55555555555555555555555555555555555555555555555555"
-SIG_FAILED="FailedSig6666666666666666666666666666666666666666666666666666"
+# Prod validators require Solana signatures as 87-88 char base58
+# (src/utils/txHash.ts); the old readable fake IDs are rejected at the
+# claim-deposit schema. Sigs must also be unique per run (ledger key
+# deposit:SOLANA_DEVNET:<sig> collides across runs otherwise).
+RUNHEX8=$(printf '%08x' "$(date +%s)")
+SIG_EXPLOIT="4444444444444444444444444444444444444444${RUNHEX8}4444444444444444444444444444444444444444"
+SIG_HONEST_POOL="5555555555555555555555555555555555555555${RUNHEX8}5555555555555555555555555555555555555555"
+SIG_TOPUP_OK="6666666666666666666666666666666666666666${RUNHEX8}6666666666666666666666666666666666666666"
+SIG_FAILED="7777777777777777777777777777777777777777${RUNHEX8}7777777777777777777777777777777777777777"
+
+note "=== wait for api health ==="
+i=0
+until curl -s -o /dev/null -w '%{http_code}' "$API/health" | grep -q '^200$'; do
+  i=$((i+1)); [ $i -gt 24 ] && fail "api never became healthy" && break
+  sleep 5
+done
+curl -s "$API/health"; echo
 
 note "=== register two fresh users via curl ==="
 SUF=$(date +%s)
@@ -58,6 +71,7 @@ note "=== honest user creates POOL intent FIRST (createdAt FIFO attribution) ===
 api_post /api/escrow/wallet/pool/deposit-intent "$T2" '{"network":"SOLANA_DEVNET","asset":"SOL","denomination":"1"}' >/dev/null
 POOL_ADDR=$(jf "$(last)" poolAddress)
 HONEST_INTENT=$(jf "$(last)" intentId)
+HONEST_EXACT=$(jf "$(last)" exactAmount)
 sleep 2
 note "=== attacker creates POOL deposit intent (denom 1 SOL) ==="
 api_post /api/escrow/wallet/pool/deposit-intent "$T1" '{"network":"SOLANA_DEVNET","asset":"SOL","denomination":"1"}' >/dev/null
@@ -98,8 +112,14 @@ case "$BAL" in
   *) fail "EXPLOIT CLAIM CREDITED balance=$BAL" ;;
 esac
 
-note "=== SCENARIO C (honest pool): genuine 1 SOL (0.6 top + 0.4 inner CPI) to pool ==="
-build_tx "$SIG_HONEST_POOL" "$(inner_grp "$(ix_json "$ATTACKER" "$POOL_ADDR" 400000000)")" "$(ix_json "$ATTACKER" "$POOL_ADDR" 600000000)"
+note "=== SCENARIO C (honest pool): genuine tagged amount (0.6 top + 0.4 inner CPI) to pool ==="
+# Prod pool attribution requires the intent's TAGGED exact amount
+# (denomination + capped tag: 1 SOL + tens of lamports), not plain 1 SOL.
+TAGGED_LAM=$(awk -v a="$HONEST_EXACT" 'BEGIN { printf "%d", a * 1000000000 }')
+PART_B=$(( TAGGED_LAM * 3 / 5 ))
+PART_A=$(( TAGGED_LAM - PART_B ))
+note "honest tagged amount $HONEST_EXACT SOL = $TAGGED_LAM lamports (split $PART_A inner + $PART_B top)"
+build_tx "$SIG_HONEST_POOL" "$(inner_grp "$(ix_json "$ATTACKER" "$POOL_ADDR" $PART_A)")" "$(ix_json "$ATTACKER" "$POOL_ADDR" $PART_B)"
 set_sigs "{\"$POOL_ADDR\":[{\"signature\":\"$SIG_HONEST_POOL\",\"confirmationStatus\":\"confirmed\",\"err\":null},{\"signature\":\"$SIG_EXPLOIT\",\"confirmationStatus\":\"confirmed\",\"err\":null}]}"
 i=0; HONEST=0
 while [ $i -lt 12 ]; do

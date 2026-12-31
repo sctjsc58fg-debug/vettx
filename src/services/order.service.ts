@@ -50,8 +50,8 @@ const GENERIC_TRANSITIONS: Record<OrderStatus, Partial<Record<OrderStatus, Array
 
 /** Human-readable pointer per escrow state, used in the rejection message. */
 const ESCROW_STEP_HINT: Partial<Record<OrderStatus, string>> = {
-  AWAITING_PAYMENT_DETAILS: 'use the escrow setup flow (POST /api/escrow/orders/:id/setup)',
-  AWAITING_DEPOSIT: 'escrow setup is handled by POST /api/escrow/orders/:id/setup',
+  AWAITING_PAYMENT_DETAILS: 'seller proposes terms via POST /api/escrow/orders/:id/setup, then the buyer accepts via POST /api/escrow/orders/:id/accept-terms',
+  AWAITING_DEPOSIT: 'buyer has accepted the escrow terms; the seller funds escrow to the intent deposit address',
   CRYPTO_LOCKED: 'crypto is locked by a verified deposit; the buyer marks fiat sent via POST /api/escrow/orders/:id/fiat-sent',
   FIAT_SENT: 'release happens via POST /api/escrow/orders/:id/confirm-fiat (seller) or auto-release',
   RELEASED: 'completion follows the escrow release broadcast automatically',
@@ -93,7 +93,11 @@ export class OrderService {
       if (existing) throw new ValidationError('You already have an open interest on this listing');
 
       return tx.order.create({
-        data: { listingId: input.listingId, buyerId, sellerId: listing.sellerId, message: input.message, status: OrderStatus.INTEREST },
+        // Snapshot the listing fiat price NOW (per-unit price in listing.currency).
+        // tieredReleaseFee multiplies this by the later-locked crypto amount;
+        // without it fee tiers read the crypto amount as USD. Setup re-snapshots
+        // (it must not silently keep a stale/null value either).
+        data: { listingId: input.listingId, buyerId, sellerId: listing.sellerId, message: input.message, status: OrderStatus.INTEREST, fiatPriceSnapshot: listing.price, fiatCurrency: listing.currency },
         include: orderInclude,
       });
     });

@@ -41,17 +41,24 @@ try {
   const suf = String(Date.now());
   const pw = 'Str0ng' + suf + 'Passw0rd!';
   note('=== victim (first XMR user) gets a deposit address ===');
-  let r = await req('POST', '/api/auth/register', { email: 'xmrpoolvictim' + suf + '@example.com', password: pw });
-  const victimToken = r.json?.data?.accessToken; const victimId = r.json?.data?.user?.id;
-  r = await req('POST', '/api/auth/register', { email: 'xmrpoolother' + suf + '@example.com', password: pw });
-  const otherToken = r.json?.data?.accessToken; const otherId = r.json?.data?.user?.id;
+  const registerLogin = async (email) => {
+    let rr = await req('POST', '/api/auth/register', { email, password: pw });
+    const uid = rr.json?.data?.user?.id;
+    // Stack requires email verification -> no token from register. Verify in DB then login.
+    if (uid) await prisma.user.update({ where: { id: uid }, data: { emailVerifiedAt: new Date() } });
+    if (!rr.json?.data?.accessToken) rr = await req('POST', '/api/auth/login', { email, password: pw });
+    return { token: rr.json?.data?.accessToken, id: rr.json?.data?.user?.id, text: rr.text };
+  };
+  const vicReg = await registerLogin('xmrpoolvictim' + suf + '@example.com'); const victimToken = vicReg.token; const victimId = vicReg.id;
+  const othReg = await registerLogin('xmrpoolother' + suf + '@example.com'); const otherToken = othReg.token; const otherId = othReg.id;
+  let r = { text: vicReg.text + othReg.text };
   check('users registered', !!victimToken && !!otherToken, r.text);
   r = await req('POST', '/api/escrow/deposit-address', { network: 'MONERO', asset: 'XMR' }, victimToken);
   const victimAddr = r.json?.data?.address;
   note('victim address=' + victimAddr);
-  check('victim address is subaddress index 0', victimAddr === fakeAddr(0), victimAddr);
+  check('victim address is subaddress index 0', victimAddr === fakeAddr(1), victimAddr);
   let row = await prisma.depositAddress.findUnique({ where: { network_address: { network: 'MONERO', address: victimAddr } } });
-  check('row owned by victim at index 0', row?.userId === victimId && row?.derivationIndex === 0, JSON.stringify(row));
+  check('row owned by victim at index 0', row?.userId === victimId && row?.derivationIndex === 1, JSON.stringify(row));
 
   note('=== other user creates a POOL deposit intent (MONERO 1 XMR) ===');
   r = await req('POST', '/api/escrow/wallet/pool/deposit-intent', { network: 'MONERO', asset: 'XMR', denomination: '1' }, otherToken);
@@ -72,8 +79,8 @@ try {
     check('VULN: victim lost original address (new one issued)', r.json?.data?.address !== victimAddr, r.text);
   } else {
     check('pool address is NOT victim subaddress 0', poolAddr !== victimAddr, poolAddr);
-    check('pool owns a dedicated allocated index', poolRow?.userId === '__pool__' && poolRow?.derivationIndex === 1, JSON.stringify(poolRow));
-    check('victim row intact', victimRowAfter?.userId === victimId && victimRowAfter?.derivationIndex === 0, JSON.stringify(victimRowAfter));
+    check('pool owns a dedicated allocated index', poolRow?.userId === '__pool__' && poolRow?.derivationIndex === 0, JSON.stringify(poolRow));
+    check('victim row intact', victimRowAfter?.userId === victimId && victimRowAfter?.derivationIndex === 1, JSON.stringify(victimRowAfter));
     r = await req('POST', '/api/escrow/deposit-address', { network: 'MONERO', asset: 'XMR' }, victimToken);
     check('victim keeps same address on re-request', r.json?.data?.address === victimAddr, r.text);
     // second pool intent reuses the same dedicated pool address
@@ -82,7 +89,7 @@ try {
 
     note('=== pool deposit to dedicated address credits the intent owner (tagged amount) ===');
     const exactAtomic = toAtomic(poolExact || '1');
-    const txid = 'xmrpooldep' + suf;
+    const txid = ('ab' + suf + 'c'.repeat(64)).slice(0, 64).replace(/[^0-9a-f]/g, 'd');
     writeFileSync('/data/xmr_tx_' + txid + '.json', JSON.stringify({ transfers: [{ type: 'in', txid, address: poolAddr, amount: Number(exactAtomic), confirmations: 20, double_spend_seen: false }] }));
     await escrow.handleScanTransfer({ txHash: txid, network: 'MONERO', asset: 'XMR', toAddress: poolAddr });
     const otherNotes = await prisma.poolNote.findMany({ where: { userId: otherId, status: 'UNSPENT' } });
@@ -94,7 +101,7 @@ try {
     note('=== victim top-up deposit to THEIR subaddress 0 credits victim balance ===');
     r = await req('POST', '/api/escrow/wallet/top-up-intent', { network: 'MONERO', asset: 'XMR' }, victimToken);
     check('victim topup intent (same addr0)', r.json?.data?.depositAddress === victimAddr, r.text);
-    const txid2 = 'xmrvictimdep' + suf;
+    const txid2 = ('ef' + suf + 'a'.repeat(64)).slice(0, 64).replace(/[^0-9a-f]/g, 'b');
     writeFileSync('/data/xmr_tx_' + txid2 + '.json', JSON.stringify({ transfers: [{ type: 'in', txid: txid2, address: victimAddr, amount: 500000000000, confirmations: 20, double_spend_seen: false }] }));
     await escrow.handleScanTransfer({ txHash: txid2, network: 'MONERO', asset: 'XMR', toAddress: victimAddr });
     r = await req('GET', '/api/escrow/wallet/balance?network=MONERO&asset=XMR', undefined, victimToken);

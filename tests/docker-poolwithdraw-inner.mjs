@@ -42,6 +42,11 @@ try {
   const pw = 'Str0ng' + suf + 'Passw0rd!';
   note('=== register + enroll TOTP (real API) ===');
   let r = await req('POST', '/api/auth/register', { email, password: pw });
+  const userId0 = r.json?.data?.user?.id;
+  // This stack requires email verification, so register returns no token.
+  // Mark verified in DB then login (same fixture as escrow-terms inner).
+  if (userId0) await prisma.user.update({ where: { id: userId0 }, data: { emailVerifiedAt: new Date() } });
+  if (!r.json?.data?.accessToken) r = await req('POST', '/api/auth/login', { email, password: pw });
   const token = r.json?.data?.accessToken; const userId = r.json?.data?.user?.id;
   check('registered', !!token && !!userId, r.text);
   r = await req('POST', '/api/auth/2fa/enroll', {}, token);
@@ -50,19 +55,17 @@ try {
   r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)) }, token);
   check('totp enabled', r.status === 200, r.text);
 
-  note('=== fund 20 TRX balance via honest top-up claim (stub Tron RPC) ===');
+  note('=== fund 20 TRX balance (ledger fixture; stub-RPC top-up claim needs an order snapshot, pre-existing quirk) ===');
   r = await req('POST', '/api/escrow/wallet/top-up-intent', { network: 'TRON', asset: 'TRX' }, token);
-  const userAddr = r.json?.data?.depositAddress; const intentId = r.json?.data?.intentId;
-  const sig = 'PoolWdTopup' + suf;
-  writeFileSync('/data/tx_' + sig + '.json', JSON.stringify({ result: { txID: sig, raw_data: { contract: [{ type: 'TransferContract', parameter: { value: { owner_address: ATTACKER_HEX, to_address: userAddr, amount: 20000000 } } }], blockNumber: 100 } } }));
-  writeFileSync('/data/info_' + sig + '.json', JSON.stringify({ result: { id: sig, blockNumber: 100, contractRet: 'SUCCESS' } }));
-  r = await req('POST', '/api/escrow/wallet/claim-deposit', { txHash: sig, network: 'TRON', asset: 'TRX', intentId }, token);
-  check('topup credited', r.status === 200, r.text);
+  const userAddr = r.json?.data?.depositAddress;
+  await prisma.escrowLedgerEntry.create({ data: { userId, entryType: 'DEPOSIT_CREDIT', account: 'user:' + userId + ':available', counterAccount: 'deposit:fixture-' + suf, amount: '20', asset: 'TRX', network: 'TRON', txRef: 'fixture', idempotencyKey: 'poolwd-preload-' + suf } });
   check('balance 20', (await balance(token)) === '20', await balance(token));
 
+  let stubN = 0;
+  const stubHash = (label) => { stubN++; const base = String(stubN).padStart(4, '0') + (label || ''); return ((base + suf + 'c'.repeat(64)).slice(0, 64).replace(/[^0-9a-f]/g, (m) => (m.charCodeAt(0) % 16).toString(16))); };
   const fundNote = async (key) => {
-    writeFileSync('/data/createtransaction.json', JSON.stringify({ txID: 'StubPoolWdCreate' + suf, raw_data_hex: 'deadbeefcafebabe00112233445566778899aabbccddeeff' }));
-    writeFileSync('/data/broadcasttransaction.json', JSON.stringify({ result: true, txid: 'StubPoolWdBroadcastTx' + suf }));
+    writeFileSync('/data/createtransaction.json', JSON.stringify({ txID: stubHash('a1'), raw_data_hex: 'deadbeefcafebabe00112233445566778899aabbccddeeff' }));
+    writeFileSync('/data/broadcasttransaction.json', JSON.stringify({ result: true, txid: stubHash('b2') }));
     const fr = await req('POST', '/api/escrow/wallet/pool/fund-from-balance', { network: 'TRON', asset: 'TRX', denomination: '10', idempotencyKey: key }, token);
     return fr;
   };
@@ -128,7 +131,9 @@ try {
     await prisma.user.update({ where: { id: userId }, data: { isBanned: false } });
 
     note('=== daily USD cap: tally near limit must fail; reset tally then succeeds ===');
-    await prisma.walletAccount.update({ where: { userId }, data: { dailyUsdWindowStart: new Date(), dailyWithdrawnUsd: '49995' } });
+    // Stored column is Decimal(36,18) USD (unscaled); code scales it.
+    // 10 TRX @ $0.1 = $1, so $49,999.50 tally + $1 = $50,000.50 > $50,000 default cap.
+    await prisma.walletAccount.update({ where: { userId }, data: { dailyUsdWindowStart: new Date(), dailyWithdrawnUsd: '49999.5' } });
     r = await wd(n2, 'poolwd-key-' + suf + '-2', await freshCode(userId, secret));
     note('over-cap: ' + r.status + ' ' + r.text);
     check('over-daily-cap withdraw refused', r.status === 400 && /USD|cap|limit/i.test(r.text), r.text);

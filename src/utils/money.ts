@@ -18,15 +18,54 @@ export function feeAmount(amount: string, bps: number): string { if(bps<=0) retu
  *   fiat value < $100        -> 2.00% (200 bps)
  *   $100 <= fiat value < $1000 -> 1.50% (150 bps)
  *   fiat value >= $1000      -> 1.00% (100 bps)
- * When no fiat value is available (no price snapshot) the gross crypto
- * amount itself is the tier basis (documented fallback).
+ * FAIL CLOSED on a missing snapshot: the old fallback fed the gross CRYPTO
+ * amount into the USD tiers (e.g. 0.5 BTC read as $0.50 -> 200bps). A
+ * null/empty/non-positive fiat value now throws; orders snapshot
+ * listing.price at creation so this never fires in practice.
  */
 export function platformFeeTierBps(fiatValue: string): number {
   const v = parseDecimalToBigInt(fiatValue);
+  if (v <= 0n) throw new Error('platformFeeTierBps: fiat value must be positive (missing fiatPriceSnapshot); refusing to guess a USD tier from the crypto amount');
   if (v < 100n * SCALE) return 200;
   if (v < 1000n * SCALE) return 150;
   return 100;
 }
 export function tieredFeeAmount(grossCryptoAmount: string, fiatValue: string | null | undefined): string {
-  return feeAmount(grossCryptoAmount, platformFeeTierBps(fiatValue ?? grossCryptoAmount));
+  if (fiatValue == null || String(fiatValue).trim() === '') {
+    throw new Error('tieredFeeAmount: no fiat value (fiatPriceSnapshot missing on order); refusing to treat the crypto amount as USD');
+  }
+  return feeAmount(grossCryptoAmount, platformFeeTierBps(String(fiatValue)));
+}
+
+/**
+ * Gas reserve. A native-asset send pays amount + chain fee from the SAME
+ * balance, so spending a full balance can never broadcast (the signer
+ * correctly throws INSUFFICIENT_FUNDS), and releasing gross-fee leaves
+ * nothing for the fee leg or its own gas. Spend paths must require
+ * balance >= amount + reserve. The reserve is booked in the ledger when
+ * funds are credited/locked; releasing it returns it to available.
+ * Env: GAS_RESERVE_<ASSET>, fallback GAS_RESERVE_DEFAULT, fallback 0.
+ */
+export function gasReserveFor(asset: string, envLike: Record<string, string | undefined>): bigint {
+  const raw = envLike['GAS_RESERVE_' + asset] ?? envLike['GAS_RESERVE_DEFAULT'] ?? '0';
+  try { const v = parseDecimalToBigInt(String(raw)); return v > 0n ? v : 0n; } catch { return 0n; }
+}
+export function canAffordWithGas(balance: bigint, amount: bigint, reserve: bigint): boolean {
+  return balance >= amount + reserve;
+}
+export function spendableAfterGas(balance: bigint, reserve: bigint): bigint {
+  const v = balance - reserve; return v > 0n ? v : 0n;
+}
+/**
+ * Fee-aware send split. A native-asset send of amount A from balance B pays
+ * A + gas from B. Sending the full balance (or full locked gross) therefore
+ * can never broadcast: the signer correctly throws INSUFFICIENT_FUNDS.
+ * Sweep/payout/release paths must send amountNet = min(want, balance -
+ * reserve) and treat the reserve as gas budget that is never left to
+ * chance. reserveLeft is the unfunded remainder after the split.
+ */
+export function feeAwareSendSplit(balance: bigint, wantAmount: bigint, reserve: bigint): { sendAmount: bigint; reserveLeft: bigint; fullyFunded: boolean } {
+  const spendable = spendableAfterGas(balance, reserve);
+  const sendAmount = wantAmount < spendable ? wantAmount : spendable;
+  return { sendAmount, reserveLeft: balance - sendAmount, fullyFunded: sendAmount >= wantAmount };
 }

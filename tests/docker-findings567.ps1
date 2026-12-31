@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 $Compose = @('compose', '--env-file', '.env.soltest', '-f', 'docker-compose.yml', '-f', 'docker-compose.trontest.yml')
 Write-Host "=== build MAIN Dockerfile images + (re)start stack with Tron stub ==="
+$env:ADDRESS_BLOCKLIST='000000000000000000000000000000000000dead,411111111111111111111111111111111111111111'
 & docker @Compose up -d --build tron-stub api worker signer
 if ($LASTEXITCODE -ne 0) { throw "compose up failed" }
 

@@ -49,12 +49,18 @@ tc_json(){ printf '{"type":"TransferContract","parameter":{"value":{"owner_addre
 # host wrapper from the live pool address and passed via env file).
 ATTACKER_HEX="41aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OTHER_HEX="41bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-SIG_EXPLOIT="TronExploitSig1111111111111111111111111111111111"
-SIG_HONEST_POOL="TronHonestPoolSig2222222222222222222222222222"
-SIG_TOPUP_EXPLOIT="TronTopupExploitSig3333333333333333333333"
-SIG_TOPUP_OK="TronTopupOkSig44444444444444444444444444444444"
-SIG_FAILED="TronFailedSig5555555555555555555555555555555555"
-SIG_MIXED="TronMixedSig66666666666666666666666666666666666"
+# Prod validators require TRON txHashes as 64 lowercase hex chars
+# (src/utils/txHash.ts); the old readable fake IDs are rejected at the
+# claim-deposit schema before any chain call. Sigs must ALSO be unique per
+# run (epoch-derived): the ledger idempotency key is deposit:TRON:<sig>, so a
+# constant sig collides with a previous run credit ({duplicate:true}).
+RUNHEX=$(printf '%x' "$(date +%s)")
+SIG_EXPLOIT="11111111111111111111${RUNHEX}111111111111111111111111111111111111"
+SIG_HONEST_POOL="22222222222222222222${RUNHEX}222222222222222222222222222222222222"
+SIG_TOPUP_EXPLOIT="33333333333333333333${RUNHEX}333333333333333333333333333333333333"
+SIG_TOPUP_OK="44444444444444444444${RUNHEX}444444444444444444444444444444444444"
+SIG_FAILED="55555555555555555555${RUNHEX}555555555555555555555555555555555555"
+SIG_MIXED="66666666666666666666${RUNHEX}666666666666666666666666666666666666"
 
 # build_tx <sig> <contracts-csv> <contractRet>
 build_tx(){
@@ -62,6 +68,14 @@ build_tx(){
   printf '{"result":{"id":"%s","blockNumber":100,"contractRet":"%s","receipt":{"result":"SUCCESS"}}}' "$1" "$3" > "/data/info_$1.json"
 }
 set_accounts(){ printf '%s' "$1" > /data/accounts.json; }
+
+note "=== wait for api health ==="
+i=0
+until curl -s -o /dev/null -w '%{http_code}' "$API/health" | grep -q '^200$'; do
+  i=$((i+1)); [ $i -gt 24 ] && fail "api never became healthy" && break
+  sleep 5
+done
+curl -s "$API/health"; echo
 
 note "=== register two fresh users via curl ==="
 SUF=$(date +%s)
@@ -77,6 +91,7 @@ note "=== honest user creates POOL intent FIRST (denom 10 TRX, FIFO attribution)
 api_post /api/escrow/wallet/pool/deposit-intent "$T2" '{"network":"TRON","asset":"TRX","denomination":"10"}' >/dev/null
 POOL_ADDR=$(jf "$(last)" poolAddress)
 HONEST_INTENT=$(jf "$(last)" intentId)
+HONEST_EXACT=$(jf "$(last)" exactAmount)
 note "pool addr: $POOL_ADDR honest_intent: $HONEST_INTENT body: $(cat $(last))"
 
 note "=== attacker creates POOL intent (10 TRX) + TOPUP intent ==="
@@ -113,8 +128,15 @@ BAL=$(jf "$(last)" balance); [ -z "$BAL" ] && BAL=$(jfv "$(last)" balance)
 note "balance: ${BAL:-0}"
 case "$BAL" in ""|0|0.0) pass "exploit claim credited 0" ;; *) fail "EXPLOIT CLAIM CREDITED balance=$BAL" ;; esac
 
-note "=== SCENARIO C (honest pool): genuine 10 TRX split 6+4 across contracts ==="
-build_tx "$SIG_HONEST_POOL" "$(tc_json "$ATTACKER_HEX" "$POOL_ADDR" 6000000),$(tc_json "$ATTACKER_HEX" "$POOL_ADDR" 4000000)" SUCCESS
+note "=== SCENARIO C (honest pool): genuine tagged amount split across contracts ==="
+# Prod pool attribution requires the intent's TAGGED exact amount
+# (denomination + capped tag), not a plain 10 TRX. Split the tagged
+# total 60/40 (in sun) across two contracts; net-to-pool must equal it.
+TAGGED_SUN=$(awk -v a="$HONEST_EXACT" 'BEGIN { printf "%d", a * 1000000 }')
+PART_A=$(( TAGGED_SUN * 3 / 5 ))
+PART_B=$(( TAGGED_SUN - PART_A ))
+note "honest tagged amount $HONEST_EXACT TRX = $TAGGED_SUN sun (split $PART_A + $PART_B)"
+build_tx "$SIG_HONEST_POOL" "$(tc_json "$ATTACKER_HEX" "$POOL_ADDR" $PART_A),$(tc_json "$ATTACKER_HEX" "$POOL_ADDR" $PART_B)" SUCCESS
 set_accounts "{\"$POOL_ADDR\":[{\"txID\":\"$SIG_HONEST_POOL\",\"ret\":[{\"contractRet\":\"SUCCESS\"}],\"raw_data\":{\"contract\":[]},\"blockNumber\":100},{\"txID\":\"$SIG_EXPLOIT\",\"ret\":[{\"contractRet\":\"SUCCESS\"}],\"raw_data\":{\"contract\":[]},\"blockNumber\":100}]}"
 i=0; HONEST=0
 while [ $i -lt 12 ]; do

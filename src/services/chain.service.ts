@@ -12,7 +12,7 @@ import { rpcUrlFor, SOLANA_GENESIS_HASHES, solanaRpcUrlsCollide } from '../confi
 /** One Tron full-node HTTP call (REST path, NOT JSON-RPC). */
 async function tronPost(rpc: string, path: string, body: unknown): Promise<any> {
   const r = await fetch(rpc.replace(/\/+$/, '') + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tronHeaders() }, body: JSON.stringify(body ?? {}) });
-  if (!r.ok) throw new Error('TRON RPC HTTP ' + r.status + ' on ' + path);
+  if (!r.ok) throw new RpcOutageError('TRON RPC HTTP ' + r.status + ' on ' + path);
   return r.json();
 }
 /** TronGrid API key (optional; raises rate limits). Sent as TRON-PRO-API-KEY. */
@@ -210,7 +210,7 @@ function scaleDown(raw: bigint, decimals: number): string {
 }
 async function fetchJson(url: string, body: unknown): Promise<any> {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  if (!r.ok) throw new Error('RPC HTTP ' + r.status);
+  if (!r.ok) throw new RpcOutageError('RPC HTTP ' + r.status);
   return r.json();
 }
 const solanaGenesisCache = new Map<string, string>();
@@ -328,7 +328,8 @@ export class ChainService {
     // so multi-output txs (payment + change) credit exactly what pays our address.
     const esploraBase = ((process.env.ESPLORA_API_URL || rpc || '').replace(/\/$/, '').replace(/\/tx$/, ''));
     if (esploraBase && (process.env.ESPLORA_API_URL || env.ESPLORA_API_URL || rpc?.includes('/tx'))) {
-      const r = await fetch(esploraBase + '/tx/' + txHash); if (!r.ok) throw new Error('BTC tx not found');
+      let r: Response; try { r = await fetch(esploraBase + '/tx/' + txHash); } catch (e:any) { throw new RpcOutageError('Esplora fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
+      if (!r.ok) { if (r.status === 404) throw new Error('BTC tx not found'); throw new RpcOutageError('Esplora HTTP ' + r.status + ' (not a 404: outage/rate-limit, never proof of absence)'); }
       const tx: any = await r.json();
       const tipR = await fetch(esploraBase + '/blocks/tip/height').catch(() => null);
       const tip = tipR?.ok ? Number(await tipR.text()) : null;
@@ -389,7 +390,7 @@ export class ChainService {
     // (get_tx_info) exposes neither recipient nor amount, so it is NOT used.
     const walletRpc = (process.env.XMR_WALLET_RPC_URL || env.XMR_WALLET_RPC_URL || '').replace(/\/$/, '');
     if (!walletRpc) throw new Error('XMR verification requires XMR_WALLET_RPC_URL (monero-wallet-rpc get_transfer_by_txid); daemon-only verification cannot determine recipient/amount');
-    const parsed = await fetchJson(walletRpc, { jsonrpc: '2.0', id: 1, method: 'get_transfer_by_txid', params: { txid: txHash } }).catch(() => null);
+    const parsed = await fetchJson(walletRpc, { jsonrpc: '2.0', id: 1, method: 'get_transfer_by_txid', params: { txid: txHash } }).catch((e:any) => { throw (e as any)?.code === 'RPC_ERROR' ? e : new RpcOutageError('XMR wallet-RPC get_transfer_by_txid failed: ' + String(e?.message ?? e).slice(0, 200)); });
     const transfers: any[] = parsed?.result?.transfers ?? [];
     const incoming = transfers.filter((t) => t?.type === 'in');
     if (!incoming.length) throw new Error('XMR tx not found in wallet (no incoming transfer for txid)');
@@ -417,9 +418,10 @@ export class ChainService {
     // The tx object alone proves only that it was submitted. Require the
     // on-chain receipt: contractRet must be present and exactly SUCCESS
     // (REVERT/OUT_OF_ENERGY/etc. moved no native coins into anyone's wallet).
-    const info = await tronGetTxInfo(rpc, txHash).catch(() => null);
+    let info: any; try { info = await tronGetTxInfo(rpc, txHash); } catch (e:any) { if ((e as any)?.code === 'RPC_ERROR') throw e; throw new RpcOutageError('TRON gettransactioninfobyid failed: ' + String(e?.message ?? e).slice(0, 200)); }
     const contractRet = String(info?.contractRet ?? '');
-    if (contractRet !== 'SUCCESS') throw new Error('TRON tx did not succeed (contractRet=' + (contractRet || 'unknown') + '); refusing to credit');
+    if (!contractRet) throw new RpcOutageError('TRON tx info has no contractRet (tx not yet indexed/confirmed on-chain; outage, not a failed tx)');
+    if (contractRet !== 'SUCCESS') throw new Error('TRON tx did not succeed (contractRet=' + contractRet + '); refusing to credit');
     const now = await tronGetNowBlock(rpc).catch(() => null);
     const tipNum = Number(now?.block_header?.raw_data?.number ?? 0); const txNum = Number(tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0); const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
     // Per-destination outputs for EVERY contract in the tx — never just

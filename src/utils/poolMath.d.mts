@@ -7,4 +7,14 @@ export function poolAccount(network: string, asset: string, amount: string): str
 export function shuffleIds<T>(ids: T[], seed: Uint8Array): T[];
 export function claimUnspent(note: { status: string } | null | undefined): boolean;
 export function ledgerBalance(rows: Array<{ amount: string; entryType: string; account: string; counterAccount?: string | null }>, account: string): bigint;
+export const POOL_TAG_WINDOW: bigint;
+export function poolTagWindow(denominations?: readonly string[]): bigint | null;
+export function poolTagStep(asset: string): bigint | null;
+export function poolTagSlots(denominations: readonly string[] | undefined, asset: string): bigint;
+export function resolvePoolDenomination(intent: { denomination?: unknown; expectedAmount?: unknown } | null | undefined, receivedAmount: string, denominations?: readonly string[]): { denomination: string; expectedAmount: string | null } | null;
 export function debitExact(balance: bigint, denomination: string): bigint | null;
+export function platformFeeTierBps(fiatValue: string): number;
+export function tieredFeeAmount(grossCryptoAmount: string, fiatValue: string | null | undefined): string;
+export function gasReserveFor(asset: string, envLike: Record<string, string | undefined>): bigint;
+export function canAffordWithGas(balance: bigint, amount: bigint, reserve: bigint): boolean;
+export function spendableAfterGas(balance: bigint, reserve: bigint): bigint;

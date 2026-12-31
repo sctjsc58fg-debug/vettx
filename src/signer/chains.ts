@@ -211,8 +211,11 @@ export async function xrpSend(args: {
 }): Promise<string> {
   assertPositive(args.amount);
   const rpc = process.env.XRP_WS_URL || rpcUrlFor(Network.XRP) || 'wss://s1.ripple.com';
-  const { Client, Wallet } = await import('xrpl');
-  const wallet = (Wallet as any).fromEntropy(args.privateKey, {}, 'secp256k1');
+  const { Client } = await import('xrpl');
+  const { xrpWalletFromPrivateKey, xrpSignPayment } = await import('../utils/xrpWallet.mjs');
+  // Raw-key Wallet construction; throws a definite UNSUPPORTED error (nothing
+  // broadcast) if the key does not derive exactly args.account. See xrpWallet.mjs.
+  const { wallet } = xrpWalletFromPrivateKey(args.privateKey, args.account);
   const drops = decToRaw(args.amount, 6);
   const client = new Client(rpc);
   try {
@@ -223,7 +226,7 @@ export async function xrpSend(args: {
       Destination: args.to,
       Amount: drops.toString(),
     });
-    const signed = wallet.sign(prepared as never);
+    const signed = xrpSignPayment(wallet, prepared as never);
     if (signed.hash) await args.onSigned?.(String(signed.hash));
     const submitted = await client.submit(signed.tx_blob);
     const hash = String((submitted as any).result?.hash ?? '');
@@ -233,7 +236,6 @@ export async function xrpSend(args: {
     await client.disconnect().catch(() => undefined);
   }
 }
-
 export async function btcNativeSend(args: {
   privateKey: Buffer;
   toAddress: string;

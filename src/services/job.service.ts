@@ -122,12 +122,27 @@ export class JobService {
           intentId: p.intentId ? String(p.intentId) : undefined,
         });
       } else if (job.type === 'DEPOSIT_SCAN_TRANSFER') {
-        await this.escrow.handleScanTransfer({
+        const r = await this.escrow.handleScanTransfer({
           txHash: String(p.txHash),
           network: p.network as Network,
           asset: p.asset as AssetCode,
           toAddress: String(p.toAddress ?? ''),
-        });
+        }) as { confirming?: boolean } | undefined;
+        if (r?.confirming) {
+          // Below threshold: the watcher cursor has already passed this
+          // block and no rescan will see the tx again. Reschedule THIS
+          // transfer promptly (dedupe key coalesces rescans) so it credits
+          // the moment confirmations land, instead of waiting for the
+          // reconciler sweep. The CONFIRMING row is the durable backstop.
+          await prisma.backgroundJob.create({
+            data: {
+              type: 'DEPOSIT_SCAN_TRANSFER',
+              payload: p as never,
+              dedupeKey: 'scan:' + String(p.network) + ':' + String(p.txHash),
+              nextAttemptAt: new Date(Date.now() + 30_000),
+            },
+          }).catch((e: any) => { if (e?.code !== 'P2002') throw e; });
+        }
       } else if (job.type === 'BROADCAST_WITHDRAWAL') {
         await this.escrow.broadcastWithdrawal(String(p.withdrawalId));
       } else if (job.type === 'ADVANCE_MIXED_WITHDRAWAL') {

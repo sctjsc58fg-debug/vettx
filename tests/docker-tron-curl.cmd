@@ -11,7 +11,7 @@ echo === rebuild api/worker/signer with the Tron fix + start stub Tron RPC ===
 echo === discover pool/user TRON addresses via curl (hex pairs for scenario H) ===
 docker run --rm --network p2p-marketplace-api_default -v p2p-marketplace-api_tron_stubdata:/data --entrypoint sh curlimages/curl:8.12.1 -c "curl -s http://api:3000/health"
 echo === run curl scenarios inside a curl container ===
-docker run --rm --network p2p-marketplace-api_default ^
+docker run --rm --user root --network p2p-marketplace-api_default ^
   -v p2p-marketplace-api_tron_stubdata:/data ^
   -v "%CD%\tests\docker-trontest-inner.sh:/inner.sh:ro" ^
   -v "%CD%\tests\docker-tron-hexpair.mjs:/hexpair.mjs:ro" ^

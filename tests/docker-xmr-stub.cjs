@@ -1,5 +1,7 @@
 const http = require('http');
 const fs = require('fs');
+const crypto = require('crypto');
+let transferSeq = 0;
 // Stub monero-wallet-rpc for Docker dynamic tests.
 //  get_address {address_index} -> deterministic fake subaddress per index
 //  get_transfers -> scenario file /stubdata/xmr_transfers.json (verbatim result)
@@ -29,7 +31,12 @@ const server = http.createServer((req, res) => {
     if (m.method === 'transfer') {
       try { fs.writeFileSync('/stubdata/xmr_transfer_last.json', JSON.stringify(m.params || {})); } catch {}
       const f = readJson('/stubdata/xmr_transfer_result.json');
-      return send(res, { jsonrpc: '2.0', id, result: f || { tx_hash: 'StubXmrTxHash00000000000000000001', tx_key: 'stubkey' } });
+      // Real monero-wallet-rpc returns a fresh txid per transfer. A constant
+      // hash here collides in the signer's TX_HASH_ALREADY_RECORDED guard on
+      // the second distinct send (prod idempotency working as designed), so
+      // generate a unique 64-hex hash per call unless a scenario overrides.
+      const uniqueHash = crypto.createHash('sha256').update('xmr-stub-transfer:' + (++transferSeq) + ':' + Date.now() + ':' + crypto.randomBytes(16).toString('hex') + ':' + JSON.stringify(m.params || {})).digest('hex');
+      return send(res, { jsonrpc: '2.0', id, result: f || { tx_hash: uniqueHash, tx_key: 'stubkey' } });
     }
     if (m.method === 'get_balance' || m.method === 'get_accounts') {
       return send(res, { jsonrpc: '2.0', id, result: { balance: 0, unlocked_balance: 0, per_subaddress: [] } });

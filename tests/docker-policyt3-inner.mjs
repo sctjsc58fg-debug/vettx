@@ -37,9 +37,11 @@ async function freshCode(userId, secret) {
   await prisma.user.update({ where: { id: userId }, data: { totpLastStep: BigInt(step - 1) } });
   return totpCodeAt(secret, Math.floor(Date.now() / 1000));
 }
+let stubNp3 = 0;
+function stubHashP3() { stubNp3++; return (String(stubNp3).padStart(6, '0') + 'abcdef0123456789'.repeat(4)).slice(0, 64); }
 function stubSuccess(suf) {
-  writeFileSync('/data/createtransaction.json', JSON.stringify({ txID: 'StubCreate' + suf, raw_data_hex: 'deadbeefcafebabe00112233445566778899aabbccddeeff' }));
-  writeFileSync('/data/broadcasttransaction.json', JSON.stringify({ result: true, txid: 'StubBroadcastTx' + suf }));
+  writeFileSync('/data/createtransaction.json', JSON.stringify({ txID: stubHashP3(), raw_data_hex: 'deadbeefcafebabe00112233445566778899aabbccddeeff' }));
+  writeFileSync('/data/broadcasttransaction.json', JSON.stringify({ result: true, txid: stubHashP3() }));
 }
 const ATTACKER_HEX = '41' + 'aa'.repeat(20);
 const balanceOf = async (t, network = 'TRON', asset = 'TRX') => (await req('GET', `/api/escrow/wallet/balance?network=${network}&asset=${asset}`, undefined, t)).json?.data?.balance;
@@ -56,14 +58,19 @@ try {
   const suf = String(Date.now());
   const pw = 'Str0ng' + suf + 'Passw0rd!';
   note('=== register buyer/seller/staff, enroll TOTP ===');
-  let r = await req('POST', '/api/auth/register', { email: 'pol3buyer' + suf + '@example.com', password: pw });
-  const buyerToken = r.json?.data?.accessToken; const buyerId = r.json?.data?.user?.id;
-  r = await req('POST', '/api/auth/register', { email: 'pol3seller' + suf + '@example.com', password: pw });
-  const sellerToken = r.json?.data?.accessToken; const sellerId = r.json?.data?.user?.id;
-  r = await req('POST', '/api/auth/register', { email: 'pol3staff' + suf + '@example.com', password: pw });
-  const staffToken = r.json?.data?.accessToken; const staffId = r.json?.data?.user?.id;
+  const regLogin = async (email) => {
+    let rr = await req('POST', '/api/auth/register', { email, password: pw });
+    const uid = rr.json?.data?.user?.id;
+    if (uid) await prisma.user.update({ where: { id: uid }, data: { emailVerifiedAt: new Date() } });
+    if (!rr.json?.data?.accessToken) rr = await req('POST', '/api/auth/login', { email, password: pw });
+    return { token: rr.json?.data?.accessToken, id: rr.json?.data?.user?.id, text: rr.text };
+  };
+  const bReg = await regLogin('pol3buyer' + suf + '@example.com'); const buyerToken = bReg.token; const buyerId = bReg.id;
+  const sReg = await regLogin('pol3seller' + suf + '@example.com'); const sellerToken = sReg.token; const sellerId = sReg.id;
+  const tReg = await regLogin('pol3staff' + suf + '@example.com'); const staffToken = tReg.token; const staffId = tReg.id;
+  let r;
   await prisma.user.update({ where: { id: staffId }, data: { role: 'MODERATOR' } });
-  check('users registered', !!buyerToken && !!sellerToken && !!staffToken, '');
+  check('users registered', !!buyerToken && !!sellerToken && !!staffToken, bReg.text + sReg.text + tReg.text);
   const buyerSecret = await enroll(buyerId, buyerToken);
   const sellerSecret = await enroll(sellerId, sellerToken);
   check('totp enrolled (buyer+seller)', !!buyerSecret && !!sellerSecret);
@@ -77,7 +84,7 @@ try {
   // seller balance 20 TRX via honest top-up claim (stub RPC)
   r = await req('POST', '/api/escrow/wallet/top-up-intent', { network: 'TRON', asset: 'TRX' }, sellerToken);
   const sellerAddr = r.json?.data?.depositAddress; const sellerIntent = r.json?.data?.intentId;
-  const sig = 'Pol3Topup' + suf;
+  const nowHex = Date.now().toString(16); const sig = ('e'.repeat(64 - nowHex.length) + nowHex).slice(0, 64);
   writeFileSync('/data/tx_' + sig + '.json', JSON.stringify({ result: { txID: sig, raw_data: { contract: [{ type: 'TransferContract', parameter: { value: { owner_address: ATTACKER_HEX, to_address: sellerAddr, amount: 20000000 } } }], blockNumber: 100 } } }));
   writeFileSync('/data/info_' + sig + '.json', JSON.stringify({ result: { id: sig, blockNumber: 100, contractRet: 'SUCCESS' } }));
   r = await req('POST', '/api/escrow/wallet/claim-deposit', { txHash: sig, network: 'TRON', asset: 'TRX', intentId: sellerIntent }, sellerToken);

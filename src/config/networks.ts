@@ -76,6 +76,23 @@ export function solanaRpcUrlsCollide(): boolean {
  * a devnet tx then cannot mint SOLANA (mainnet) balance, and vice versa.
  * Values confirmed against the public RPCs (api.mainnet-beta / api.devnet).
  */
+/**
+ * How long a deposit intent may sit in CONFIRMING before reconciliation
+ * may mark it FAILED. The old default reused RECONCILE_STUCK_MINUTES=5,
+ * far shorter than a BTC confirmation wait; the per-network value below
+ * always wins when longer, and the reconciler re-drives verifyTx before
+ * failing (see escrow.service reconcileStuck).
+ */
+export const CONFIRMING_TIMEOUT_MINUTES: Partial<Record<Network, number>> = {
+  BITCOIN: 1440, ETHEREUM: 360, SEPOLIA: 360, BSC: 360,
+  TRON: 360, SOLANA: 180, SOLANA_DEVNET: 180, XRP: 120, MONERO: 1440,
+};
+export function confirmingTimeoutMinutes(n: Network): number {
+  const per = CONFIRMING_TIMEOUT_MINUTES[n] ?? 0;
+  const global = (env as unknown as { DEPOSIT_CONFIRMING_TIMEOUT_MINUTES?: number }).DEPOSIT_CONFIRMING_TIMEOUT_MINUTES ?? 1440;
+  return Math.max(per, global, env.RECONCILE_STUCK_MINUTES);
+}
+
 export const SOLANA_GENESIS_HASHES: Partial<Record<Network, string>> = {
   [Network.SOLANA]: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
   [Network.SOLANA_DEVNET]: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',

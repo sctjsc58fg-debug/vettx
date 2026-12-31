@@ -169,7 +169,9 @@ const envSchema = z
     RATE_LIMIT_MONEY_MAX: z.coerce.number().int().min(1).default(15), // tighter than RATE_LIMIT_MAX
     RATE_LIMIT_MONEY_WINDOW: z.string().default('1 minute'),
     RECONCILE_INTERVAL_SEC: z.coerce.number().int().min(10).max(3600).default(300), // 5-15 min recommended
-    RECONCILE_STUCK_MINUTES: z.coerce.number().int().min(1).max(1440).default(5),
+    GAS_RESERVE_DEFAULT: z.string().regex(/^\d+(\.\d{1,18})?$/).default('0'), // native units kept back for chain gas (see utils/money.ts gasReserveFor)
+    DEPOSIT_CONFIRMING_TIMEOUT_MINUTES: z.coerce.number().int().min(60).max(10080).default(1440), // CONFIRMING -> FAILED floor; per-network timeouts in config/networks.ts always win when longer
+    RECONCILE_STUCK_MINUTES: z.coerce.number().int().min(60).max(10080).default(1440), // was 5: longer than any chain confirmation window (see networks.ts per-network timeouts)
     AUTO_RELEASE_INTERVAL_SEC: z.coerce.number().int().min(5).max(600).default(30),
     // --- Redis / multi-instance (discussion store, rate-limit store, BullMQ transport) ---
     REDIS_URL: z.string().refine((v) => !v || /^rediss?:\/\//.test(v), { message: 'REDIS_URL must start with redis:// or rediss://' }).optional(),
