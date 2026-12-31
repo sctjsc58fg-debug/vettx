@@ -92,12 +92,6 @@ enum LedgerEntryType {
   WITHDRAWAL
 }
 
-enum PaymentMethod {
-  BANK_TRANSFER
-  CASH
-  OTHER
-}
-
 enum DisputeStatus {
   OPEN
   RESOLVED
@@ -187,12 +181,13 @@ model User {
   depositIntents    DepositIntent[]
   payoutAddresses   PayoutAddress[]
   ledgerEntries     EscrowLedgerEntry[]
-  paymentDetailsSubmitted OrderPaymentDetails[]
   disputesOpened    Dispute[]       @relation("DisputeOpener")
   disputesResolved  Dispute[]       @relation("DisputeResolver")
   walletAccount     WalletAccount?
   poolNotes         PoolNote[]
   poolPayouts       PoolPayout[]
+  // NOTE: no payment-details relation — the platform never custodies
+  // bank/IBAN/fiat details; fiat is exchanged off-platform between parties.
 
   @@index([email])
   @@index([role])
@@ -328,7 +323,6 @@ model Order {
   depositExpiresAt    DateTime?
   fiatExpiresAt       DateTime?
   autoReleaseAt       DateTime?
-  paymentDetailsConfirmedAt DateTime?
   lockedAmount        Decimal? @db.Decimal(36, 18)
   lockedTxHash        String?
   // Buyer agreement to seller-proposed escrow terms (set only on buyer accept;
@@ -342,7 +336,6 @@ model Order {
   releasedTxHash      String?
   reorgFlag           Boolean @default(false)
   version             Int @default(0)
-  paymentDetails      OrderPaymentDetails?
   depositIntents      DepositIntent[]
   ledgerEntries       EscrowLedgerEntry[]
   disputes            Dispute[]
@@ -524,28 +517,10 @@ model EscrowLedgerEntry {
   @@index([account, asset, network])
 }
 
-model OrderPaymentDetails {
-  id              String @id @default(cuid())
-  orderId         String @unique
-  order           Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  submittedById   String
-  submittedBy     User @relation(fields: [submittedById], references: [id], onDelete: Cascade)
-  method          PaymentMethod
-  accountHolder   String
-  bankName        String?
-  // AES-256-GCM ciphertext (v1.iv.tag.data), never plaintext. Cleared on redaction.
-  accountNumberEnc String?
-  ibanEnc         String?
-  accountMasked   String
-  currency        String @default("USD")
-  instructions    String?
-  confirmedByBuyerAt DateTime?
-  redactedAt      DateTime?
-  expiresAt       DateTime?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  @@index([submittedById])
-}
+// OrderPaymentDetails model REMOVED: the platform never custodies bank/IBAN
+// or any fiat payment details. Fiat is exchanged off-platform between the
+// parties; on-platform escrow only locks crypto until the seller confirms
+// receipt. See migration remove_order_payment_details (drops the table).
 
 model PayoutAddress {
   id          String @id @default(cuid())

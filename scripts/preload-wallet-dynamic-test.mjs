@@ -45,8 +45,7 @@ try{
  await req('PATCH','/api/orders/'+orderId+'/status',{status:'ACCEPTED'},seller.token);
  r=await req('POST','/api/escrow/payout-address',{network:'SEPOLIA',asset:'USDT',address:'0xBuyerPreload00000000000000000000000001',totpCode:await totpFor(buyer,buyerSecret)},buyer.token); check('buyer payout preregistered',r.status===201,r.text);
  r=await req('POST','/api/escrow/orders/'+orderId+'/setup',{network:'SEPOLIA',asset:'USDT',amount:'200',payoutAddress:'0xBuyerPreload00000000000000000000000001'},seller.token); check('setup SEPOLIA 200 -> AWAITING_DEPOSIT (P2P)',r.status===200&&r.json?.data?.status==='AWAITING_DEPOSIT',r.text);
- r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details',{method:'BANK_TRANSFER',accountHolder:'Seller P',bankName:'TestBank',accountNumber:'9876543210',currency:'USD'},seller.token); check('P2P payment-details rejected -> 400',r.status===400,r.text);
- r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details/confirm',{},buyer.token); check('P2P confirm ack (already AWAITING_DEPOSIT)',r.status===200&&r.json?.data?.status==='AWAITING_DEPOSIT',r.text);
+ r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details',{method:'BANK_TRANSFER',accountHolder:'Seller P',bankName:'TestBank',accountNumber:'9876543210',currency:'USD'},seller.token); check('P2P payment-details endpoint removed -> 404',r.status===404,r.text);
  r=await req('POST','/api/escrow/orders/'+orderId+'/fund-from-balance',{},buyer.token); check('buyer fund-from-balance -> 403',r.status===403,r.text);
  r=await req('POST','/api/escrow/orders/'+orderId+'/fund-from-balance',{},seller.token); check('seller fund-from-balance -> CRYPTO_LOCKED',r.status===200&&r.json?.data?.status==='CRYPTO_LOCKED',r.text);
  r=await req('POST','/api/escrow/orders/'+orderId+'/fund-from-balance',{},seller.token); check('double fund-from-balance -> 400',r.status===400,r.text);

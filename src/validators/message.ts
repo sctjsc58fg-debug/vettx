@@ -1,16 +1,16 @@
 import { z } from 'zod';
-import { paginationSchema } from '../utils/pagination.js';
+import { paginationSchema, noControlChars } from '../utils/pagination.js';
 
 export const createConversationSchema = z
   .object({
     participantId: z.string().cuid('Invalid participant id'),
     listingId: z.string().cuid().optional(),
-    initialMessage: z.string().trim().min(1).max(5000).optional(),
+    initialMessage: noControlChars.trim().min(1).max(5000).optional(),
   })
   .strict();
 
 export const sendMessageSchema = z
-  .object({ content: z.string().trim().min(1).max(5000) })
+  .object({ content: noControlChars.trim().min(1).max(5000) })
   .strict();
 
 export const conversationQuerySchema = paginationSchema;

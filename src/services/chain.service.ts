@@ -11,7 +11,7 @@ import { rpcUrlFor, SOLANA_GENESIS_HASHES, solanaRpcUrlsCollide } from '../confi
 
 /** One Tron full-node HTTP call (REST path, NOT JSON-RPC). */
 async function tronPost(rpc: string, path: string, body: unknown): Promise<any> {
-  const r = await fetch(rpc.replace(/\/+$/, '') + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tronHeaders() }, body: JSON.stringify(body ?? {}) });
+  const r = await fetch(rpc.replace(/\/+$/, '') + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tronHeaders() }, body: JSON.stringify(body ?? {}), signal: AbortSignal.timeout(20_000) });
   if (!r.ok) throw new RpcOutageError('TRON RPC HTTP ' + r.status + ' on ' + path);
   return r.json();
 }
@@ -209,7 +209,7 @@ function scaleDown(raw: bigint, decimals: number): string {
   return (neg ? '-' : '') + w.toString() + (f ? '.' + f : '');
 }
 async function fetchJson(url: string, body: unknown): Promise<any> {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
   if (!r.ok) throw new RpcOutageError('RPC HTTP ' + r.status);
   return r.json();
 }
@@ -328,13 +328,13 @@ export class ChainService {
     // so multi-output txs (payment + change) credit exactly what pays our address.
     const esploraBase = ((process.env.ESPLORA_API_URL || rpc || '').replace(/\/$/, '').replace(/\/tx$/, ''));
     if (esploraBase && (process.env.ESPLORA_API_URL || env.ESPLORA_API_URL || rpc?.includes('/tx'))) {
-      let r: Response; try { r = await fetch(esploraBase + '/tx/' + txHash); } catch (e:any) { throw new RpcOutageError('Esplora fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
+      let r: Response; try { r = await fetch(esploraBase + '/tx/' + txHash, { signal: AbortSignal.timeout(20_000) }); } catch (e:any) { throw new RpcOutageError('Esplora fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
       if (!r.ok) { if (r.status === 404) throw new Error('BTC tx not found'); throw new RpcOutageError('Esplora HTTP ' + r.status + ' (not a 404: outage/rate-limit, never proof of absence)'); }
       const tx: any = await r.json();
       // A failed tip lookup must NOT default to 0 confirmations: handleReorg
       // reads confirmations < required as a vanished deposit and would reverse
       // a real payment on a mere Esplora rate-limit/outage. Fail closed.
-      let tipR: Response; try { tipR = await fetch(esploraBase + '/blocks/tip/height'); } catch (e:any) { throw new RpcOutageError('Esplora tip fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
+      let tipR: Response; try { tipR = await fetch(esploraBase + '/blocks/tip/height', { signal: AbortSignal.timeout(20_000) }); } catch (e:any) { throw new RpcOutageError('Esplora tip fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
       if (!tipR.ok) throw new RpcOutageError('Esplora tip HTTP ' + tipR.status + ' (rate-limit/outage, never proof of absence)');
       const tip = Number((await tipR.text()).trim());
       if (!Number.isFinite(tip)) throw new RpcOutageError('Esplora tip height unparseable');

@@ -3,6 +3,7 @@ import prisma from '../utils/prisma.js';
 import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '../utils/errors.js';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
 import type { CreateOrderInput, UpdateOrderStatusInput } from '../validators/order.js';
+import { maskAddress, stripForbiddenStaffFields } from '../utils/staffSerializers.js';
 
 const orderInclude = {
   listing: { select: { id: true, title: true, price: true, currency: true, images: true, status: true } },
@@ -158,6 +159,14 @@ export class OrderService {
     if (!order) throw new NotFoundError('Order not found');
     const isParticipant = order.buyerId === actor.id || order.sellerId === actor.id;
     if (!isParticipant && !isStaff(actor)) throw new ForbiddenError('Access denied');
-    return order;
+    // Staff serializer discipline: a non-party moderator never receives raw
+    // payout destinations (same masking as withdrawals/payouts); admins and
+    // the parties themselves see the full address. Credential/payment-secret
+    // keys are swept for every role as a backstop.
+    if (!isParticipant && actor.role !== Role.ADMIN) {
+      const { buyerPayoutAddress, ...rest } = order;
+      return stripForbiddenStaffFields({ ...rest, buyerPayoutAddress: null, buyerPayoutAddressMasked: maskAddress(buyerPayoutAddress) }, actor);
+    }
+    return stripForbiddenStaffFields(order, actor);
   }
 }

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Role } from '@prisma/client';
-import { paginationSchema } from '../utils/pagination.js';
+import { paginationSchema, noControlChars } from '../utils/pagination.js';
 
 /** Query-string booleans arrive as strings; coerce strictly. */
 const booleanQuery = z
@@ -26,7 +26,7 @@ export const createCategorySchema = z
       .max(100)
       .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Slug must be lowercase alphanumeric with hyphens')
       .optional(),
-    description: z.string().trim().max(500).optional(),
+    description: noControlChars.trim().max(500).optional(),
     parentId: z.string().cuid().optional(),
   })
   .strict();

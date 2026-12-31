@@ -46,7 +46,7 @@ test('signer: ambiguous failures are UNKNOWN, never reclaimable FAILED', () => {
 
 test('serializableCredit throws on exhausted serialization conflicts', () => {
   const block = escrow.split('function serializableCredit')[1].split('type StepUpResult')[0];
-  assert.ok(block.includes("e?.code === 'P2002'"));
+  assert.ok(block.includes("code === 'P2002'"));
   assert.ok(!block.includes('isSerializationConflict(e)) return { duplicate'));
 });
 

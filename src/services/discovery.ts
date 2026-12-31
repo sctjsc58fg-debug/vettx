@@ -101,7 +101,7 @@ async function discoverXmr(a: DiscoverArgs, txHash: string): Promise<string | nu
     const canonical = normalizeTxHash(a.network, txHash);
     if (await txHashRecordedElsewhere(canonical, a)) return null;
     const targetAtomic = parseDecimalToBigInt(a.amount) / 10n ** 6n;
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_transfer_by_txid', params: { txid: canonical } }) });
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_transfer_by_txid', params: { txid: canonical } }), signal: AbortSignal.timeout(20_000) });
     if (!r.ok) return null;
     const transfers: any[] = ((await r.json()) as any)?.result?.transfers ?? [];
     const out = transfers.find((t) => t?.type === 'out' && !t?.double_spend_seen && String(t?.address ?? '') === a.toAddress && BigInt(t?.amount ?? 0) === targetAtomic && targetAtomic > 0n);

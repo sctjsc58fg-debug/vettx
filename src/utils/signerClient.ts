@@ -33,6 +33,7 @@ async function signerFetch<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, {
+      signal: AbortSignal.timeout(30_000),
       ...init,
       headers: {
         'Content-Type': 'application/json',

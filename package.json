@@ -79,6 +79,11 @@
   },
   "overrides": {
     "effect": "3.22.6",
-    "deepmerge-ts": "9.0.0"
+    "deepmerge-ts": "9.0.0",
+    "ws": "^8.23.4",
+    "glob": "^15.0.20",
+    "jayson": "^5.1.2",
+    "stream-json": "^3.9.1",
+    "uuid": "^11.1.1"
   }
 }

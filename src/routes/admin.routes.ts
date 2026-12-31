@@ -3,6 +3,7 @@ import { Role } from '@prisma/client';
 import { AdminController } from '../controllers/admin.controller.js';
 import { AdminService } from '../services/admin.service.js';
 import { validate } from '../middleware/validate.js';
+import { cuidParamSchema, paginationSchema } from '../utils/pagination.js';
 import { authenticate, requireRoles } from '../middleware/auth.js';
 import { updateUserRoleSchema, banUserSchema, createCategorySchema, updateCategorySchema, reportActionSchema, userQuerySchema, reportQuerySchema } from '../validators/admin.js';
 import type { CreateCategoryInput, UpdateCategoryInput, BanUserInput, ReportActionInput, UpdateUserRoleInput, UserQueryInput, ReportQueryInput } from '../validators/admin.js';
@@ -11,7 +12,7 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
   const service = new AdminService();
   const controller = new AdminController(service);
 
-  app.get('/categories', controller.listCategories);
+  app.get<{ Querystring: { page: number; limit: number } }>('/categories', { preHandler: validate(paginationSchema, 'query') }, controller.listCategories);
 
   app.register(async (adminScope) => {
     adminScope.addHook('preHandler', authenticate);
@@ -32,6 +33,6 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
 
     modScope.get<{ Querystring: ReportQueryInput }>('/reports', { preHandler: [validate(reportQuerySchema, 'query')] }, controller.listReports);
     modScope.patch<{ Params: { id: string }; Body: ReportActionInput }>('/reports/:id', { preHandler: [validate(reportActionSchema)] }, controller.actionReport);
-    modScope.delete<{ Params: { id: string } }>('/listings/:id', controller.softDeleteListing);
+    modScope.delete<{ Params: { id: string } }>('/listings/:id', { preHandler: [validate(cuidParamSchema, 'params')] }, controller.softDeleteListing);
   });
 }

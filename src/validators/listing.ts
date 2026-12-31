@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ListingStatus } from '@prisma/client';
-import { paginationSchema } from '../utils/pagination.js';
+import { paginationSchema, noControlChars } from '../utils/pagination.js';
 
 const money = z.coerce.number().positive('Price must be positive').max(99999999.99);
 
@@ -17,7 +17,7 @@ export const createListingSchema = z
     minAmount: z.coerce.number().nonnegative().optional(),
     maxAmount: z.coerce.number().positive().optional(),
     categoryId: z.string().cuid('Invalid category id'),
-    location: z.string().trim().max(200).optional(),
+    location: noControlChars.trim().max(200).optional(),
     images: z.array(z.string().url().max(2048)).max(10).default([]),
     status: publishableStatus.default(ListingStatus.DRAFT),
   })
@@ -36,7 +36,7 @@ export const updateListingSchema = z
     minAmount: z.coerce.number().nonnegative().optional(),
     maxAmount: z.coerce.number().positive().optional(),
     categoryId: z.string().cuid('Invalid category id').optional(),
-    location: z.string().trim().max(200).optional(),
+    location: noControlChars.trim().max(200).optional(),
     images: z.array(z.string().url().max(2048)).max(10).optional(),
     status: publishableStatus.optional(),
   })
@@ -50,7 +50,7 @@ export const listingQuerySchema = paginationSchema
     maxPrice: z.coerce.number().min(0).optional(),
     minAmount: z.coerce.number().min(0).optional(),
     maxAmount: z.coerce.number().min(0).optional(),
-    location: z.string().trim().max(200).optional(),
+    location: noControlChars.trim().max(200).optional(),
     status: z.nativeEnum(ListingStatus).optional(),
     sellerId: z.string().cuid().optional(),
     sortBy: z.enum(['createdAt', 'price', 'title']).default('createdAt'),

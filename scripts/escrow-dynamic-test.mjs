@@ -37,13 +37,10 @@ try{
  r=await req('POST','/api/escrow/orders/'+orderId+'/discussion/messages',{content:'Hello, ready when you are'},seller.token); check('seller posts discussion',r.status===201,r.text);
  r=await req('GET','/api/escrow/orders/'+orderId+'/discussion/messages?page=1&limit=10',undefined,outsider.token); check('outsider discussion read -> 403',r.status===403,r.text);
  r=await req('GET','/api/escrow/orders/'+orderId+'/discussion/messages?page=1&limit=10',undefined,mod.token); check('moderator pre-dispute -> 403',r.status===403,r.text);
- // P2P model: NO bank details collected/submitted to the platform at all.
- r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details',{method:'BANK_TRANSFER',accountHolder:'Seller E',bankName:'TestBank',accountNumber:'1234567890',currency:'USD'},seller.token); check('P2P: seller payment-details rejected (fiat off-platform) -> 400',r.status===400,r.text);
- r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details',{method:'BANK_TRANSFER',accountHolder:'Seller E',bankName:'TestBank',accountNumber:'1234567890',currency:'USD'},buyer.token); check('P2P: buyer payment-details rejected -> 400',r.status===400,r.text);
- r=await req('GET','/api/escrow/orders/'+orderId+'/payment-details',undefined,buyer.token); check('P2P: no payment details stored -> 404',r.status===404,r.text);
- r=await req('GET','/api/escrow/orders/'+orderId+'/payment-details',undefined,outsider.token); check('outsider payment-details -> 403/404',r.status===403||r.status===404,r.text);
- // confirm = harmless ack returning escrow terms (already AWAITING_DEPOSIT)
- r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details/confirm',{},buyer.token); check('P2P confirm ack -> AWAITING_DEPOSIT + amount 100',r.status===200&&r.json?.data?.status==='AWAITING_DEPOSIT'&&r.json?.data?.expectedAmount==='100',r.text);
+ // P2P model: NO bank details on the platform at all — endpoints removed (404).
+ r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details',{method:'BANK_TRANSFER',accountHolder:'Seller E',bankName:'TestBank',accountNumber:'1234567890',currency:'USD'},seller.token); check('P2P: payment-details endpoint removed -> 404',r.status===404,r.text);
+ r=await req('GET','/api/escrow/orders/'+orderId+'/payment-details',undefined,buyer.token); check('P2P: payment-details GET removed -> 404',r.status===404,r.text);
+ r=await req('POST','/api/escrow/orders/'+orderId+'/payment-details/confirm',{},buyer.token); check('P2P: payment-details confirm removed -> 404',r.status===404,r.text);
  const depAddr=setupAddr, intentId=setupIntentId;
  // deposit-address endpoint deterministic
  r=await req('POST','/api/escrow/deposit-address',{network:'TRON',asset:'USDT'},seller.token); check('deposit-address deterministic same',r.status===200&&r.json?.data?.address===depAddr,r.text);

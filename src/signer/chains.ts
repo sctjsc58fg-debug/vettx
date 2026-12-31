@@ -250,7 +250,7 @@ export async function btcNativeSend(args: {
   const pubkey = Buffer.from(secp.pointFromScalar(args.privateKey, true) as Uint8Array);
   const fromAddress = p2wpkhAddress(pubkey, hrp);
   const amountSat = decToRaw(args.amount, 8);
-  const utxoRes = await fetch(esplora + '/address/' + fromAddress + '/utxo');
+  const utxoRes = await fetch(esplora + '/address/' + fromAddress + '/utxo', { signal: AbortSignal.timeout(20_000) });
   if (!utxoRes.ok) throw Object.assign(new Error('Esplora UTXO HTTP ' + utxoRes.status), { code: 'BROADCAST_FAILED' });
   const utxos = (await utxoRes.json()) as any[];
   const netObj = hrp === 'bc' ? networks.bitcoin : networks.testnet;
@@ -289,7 +289,7 @@ export async function btcNativeSend(args: {
   const extracted = psbt.extractTransaction();
   await args.onSigned?.(extracted.getId());
   const rawTx = extracted.toHex();
-  const bcRes = await fetch(esplora + '/tx', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: rawTx });
+  const bcRes = await fetch(esplora + '/tx', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: rawTx, signal: AbortSignal.timeout(20_000) });
   if (!bcRes.ok) {
     throw Object.assign(new Error('Esplora broadcast HTTP ' + bcRes.status), { code: 'BROADCAST_FAILED' });
   }
@@ -323,6 +323,7 @@ export async function tronNativeSend(args: {
       amount: Number(sun),
       visible: true,
     }),
+    signal: AbortSignal.timeout(20_000),
   });
   if (!createRes.ok) throw Object.assign(new Error('TRON createtransaction HTTP ' + createRes.status), { code: 'BROADCAST_FAILED' });
   const tx: any = await createRes.json();
@@ -358,6 +359,7 @@ export async function tronNativeSend(args: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...tronHdr },
     body: JSON.stringify(signedTx),
+    signal: AbortSignal.timeout(20_000),
   });
   if (!bcRes.ok) throw Object.assign(new Error('TRON broadcast HTTP ' + bcRes.status), { code: 'BROADCAST_FAILED' });
   const bc: any = await bcRes.json();
@@ -406,6 +408,7 @@ export async function xmrWalletSend(args: { to: string; amount: string; accountI
         do_not_relay: false,
       },
     }),
+    signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw Object.assign(new Error('XMR wallet RPC HTTP ' + res.status), { code: 'BROADCAST_FAILED' });
   const j: any = await res.json();

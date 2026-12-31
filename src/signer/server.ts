@@ -70,6 +70,9 @@ function tokenMatches(candidate: unknown): boolean {
 }
 
 app.addHook('onRequest', async (req, reply) => {
+  // Optional loopback/private-network allowlist (F4): SIGNER_ALLOWED_IPS=comma-separated IPs; unset = allow any (compose network). Health stays token-free for probes.
+  const allowedIps=(process.env.SIGNER_ALLOWED_IPS||'').split(',').map(s=>s.trim()).filter(Boolean);
+  if (allowedIps.length && !allowedIps.includes(req.ip)) return reply.status(403).send({ error: { code: 'FORBIDDEN', message: 'Signer access restricted' } });
   if (req.url === '/health') return;
   if (!tokenMatches(req.headers['x-signer-token'])) {
     return reply.status(401).send({ error: { code: 'UNAUTHORIZED', message: 'Invalid or missing X-Signer-Token' } });

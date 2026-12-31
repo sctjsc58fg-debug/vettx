@@ -46,8 +46,7 @@ TS=$(echo $EXP|cut -d' ' -f1); SIG=$(echo $EXP|cut -d' ' -f2)
 R=$(curl -s -X POST "$B/escrow/webhooks/mock" -H 'Content-Type: application/json' -H "x-webhook-signature: $SIG" -H "x-webhook-timestamp: $TS" -H "x-webhook-event-id: ev_flow_$S" -d "$PAYLOAD"); show "12 seller preloads 200 (signed webhook)" "$R"
 sleep 4
 R=$(req GET '/escrow/wallet/balance?network=SEPOLIA&asset=USDT' "$ST" ""); show "13 seller balance (expect 200)" "$R"
-R=$(req POST "/escrow/orders/$ORD/payment-details" "$ST" '{"method":"BANK_TRANSFER","accountHolder":"Seller Flow","bankName":"TestBank","accountNumber":"9876543210","currency":"USD"}'); show "14 P2P: bank-details submission rejected (fiat off-platform, expect 400)" "$R"
-R=$(req POST "/escrow/orders/$ORD/payment-details/confirm" "$BT" '{}'); show "15 P2P confirm ack (already AWAITING_DEPOSIT)" "$R"
+R=$(req POST "/escrow/orders/$ORD/payment-details" "$ST" '{"method":"BANK_TRANSFER","accountHolder":"Seller Flow","bankName":"TestBank","accountNumber":"9876543210","currency":"USD"}'); show "14 P2P: bank-details endpoint removed (expect 404)" "$R"
 R=$(req POST "/escrow/orders/$ORD/fiat-sent" "$BT" '{"amount":200,"reference":"early"}'); show "16a NEG fiat-sent before lock (expect 400)" "$R"
 R=$(req POST "/escrow/orders/$ORD/fund-from-balance" "$BT" '{}'); show "16b NEG buyer fund-from-balance (expect 403)" "$R"
 R=$(req POST "/escrow/orders/$ORD/fund-from-balance" "$ST" '{}'); show "17 seller locks 200 (expect CRYPTO_LOCKED)" "$R"

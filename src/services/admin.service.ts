@@ -152,12 +152,29 @@ export class AdminService {
     return { success: true };
   }
 
-  async listCategories() {
-    return prisma.category.findMany({
-      where: { deletedAt: null },
-      orderBy: { name: 'asc' },
-      include: { children: { where: { deletedAt: null }, select: { id: true, name: true, slug: true } } },
-    });
+  /** Public category list (unauthenticated route): explicit page/limit over
+   * categories (same name-ordered set as before, windowed), children capped
+   * per category with a childrenTruncated flag — never an unbounded fetch. */
+  async listCategories(page: number, limit: number) {
+    const { skip, take } = getPagination(page, limit);
+    const where: Prisma.CategoryWhereInput = { deletedAt: null };
+    const CHILD_CAP = 100;
+    const [rows, total] = await Promise.all([
+      prisma.category.findMany({
+        where, skip, take, orderBy: { name: 'asc' },
+        select: {
+          id: true, name: true, slug: true, description: true, parentId: true, createdAt: true, updatedAt: true,
+          children: { where: { deletedAt: null }, take: CHILD_CAP, orderBy: { name: 'asc' }, select: { id: true, name: true, slug: true } },
+        },
+      }),
+      prisma.category.count({ where }),
+    ]);
+    const childCounts = rows.length
+      ? await prisma.category.groupBy({ by: ['parentId'], where: { parentId: { in: rows.map((r) => r.id) }, deletedAt: null }, _count: { _all: true } })
+      : [];
+    const countByParent = new Map(childCounts.map((c) => [c.parentId as string, c._count._all]));
+    const data = rows.map((r) => ({ ...r, childrenTruncated: (countByParent.get(r.id) ?? r.children.length) > r.children.length }));
+    return buildPaginatedResponse(data, total, page, limit);
   }
 
   // ---- Reports ----

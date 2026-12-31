@@ -2,6 +2,7 @@ import { FastifyInstance, FastifyRequest } from 'fastify';
 import { ListingController } from '../controllers/listing.controller.js';
 import { ListingService } from '../services/listing.service.js';
 import { validate } from '../middleware/validate.js';
+import { cuidParamSchema } from '../utils/pagination.js';
 import { authenticate } from '../middleware/auth.js';
 import { createListingSchema, updateListingSchema, listingQuerySchema } from '../validators/listing.js';
 import prisma from '../utils/prisma.js';
@@ -41,7 +42,7 @@ export async function listingRoutes(app: FastifyInstance): Promise<void> {
   );
   app.get<{ Params: { id: string } }>(
     '/:id',
-    { preHandler: [optionalAuthenticate] },
+    { preHandler: [optionalAuthenticate, validate(cuidParamSchema, 'params')] },
     controller.getById,
   );
 
@@ -52,9 +53,9 @@ export async function listingRoutes(app: FastifyInstance): Promise<void> {
   );
   app.patch<{ Params: { id: string }; Body: import('../validators/listing.js').UpdateListingInput }>(
     '/:id',
-    { preHandler: [authenticate, validate(updateListingSchema)] },
+    { preHandler: [authenticate, validate(cuidParamSchema, 'params'), validate(updateListingSchema)] },
     controller.update,
   );
-  app.delete<{ Params: { id: string } }>('/:id', { preHandler: [authenticate] }, controller.delete);
-  app.post<{ Params: { id: string } }>('/:id/sold', { preHandler: [authenticate] }, controller.markSold);
+  app.delete<{ Params: { id: string } }>('/:id', { preHandler: [authenticate, validate(cuidParamSchema, 'params')] }, controller.delete);
+  app.post<{ Params: { id: string } }>('/:id/sold', { preHandler: [authenticate, validate(cuidParamSchema, 'params')] }, controller.markSold);
 }

@@ -34,6 +34,12 @@ export function errorHandler(
     return send(reply, error.statusCode, error.code ?? 'APP_ERROR', error.message, error.details);
   }
 
+  // Unencodable input (e.g. NUL bytes — Postgres 22021) surfaced as PrismaClientUnknownRequestError: this is caller error, not a server fault. Map to 400 so fuzzed input can never manufacture a 500.
+  if (error instanceof Prisma.PrismaClientUnknownRequestError && /22021|invalid byte sequence|control characters/i.test(String((error as {message?:string}).message ?? ''))) {
+    request.log.warn({ err: error }, 'Invalid byte sequence rejected');
+    return send(reply, 400, 'VALIDATION_ERROR', 'Validation failed');
+  }
+
   // Prisma known request errors: map to safe client messages
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
     if (error.code === 'P2002') return send(reply, 409, 'CONFLICT', 'Resource already exists');

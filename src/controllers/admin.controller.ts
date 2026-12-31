@@ -41,9 +41,9 @@ export class AdminController {
     return reply.send({ success: true, data: { message: 'Category deleted' } });
   };
 
-  listCategories = async (_request: FastifyRequest, reply: FastifyReply) => {
-    const cats = await this.adminService.listCategories();
-    return reply.send({ success: true, data: cats });
+  listCategories = async (request: FastifyRequest<{ Querystring: { page: number; limit: number } }>, reply: FastifyReply) => {
+    const result = await this.adminService.listCategories(request.query.page, request.query.limit);
+    return reply.send({ success: true, ...result });
   };
 
   listReports = async (request: FastifyRequest<{ Querystring: ReportQueryInput }>, reply: FastifyReply) => {

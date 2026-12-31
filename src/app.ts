@@ -11,13 +11,15 @@ import { errorHandler } from './middleware/errorHandler.js';
 import { registerRoutes } from './routes/index.js';
 import { bindAuditLogger } from './utils/audit.js';
 import { getRedis, redisEnabled } from './utils/redis.js';
+import { ValidationError } from './utils/errors.js';
+import { hasForbiddenControlChars } from './utils/pagination.js';
 
 const SECURITY_HEADERS = {
   // The API only returns JSON (plus Swagger UI in dev), so a strict CSP is safe.
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", "'unsafe-inline'"], // Swagger UI inline bootstrap
+      scriptSrc: ["'self'"], // Swagger UI needs unsafe-inline; serve docs over a separate origin — API JSON never needs inline scripts (F-hardening)
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", 'data:', 'https:'],
       objectSrc: ["'none'"],
@@ -31,6 +33,12 @@ const SECURITY_HEADERS = {
   // HSTS effective under HTTPS (harmless over plain HTTP in local dev).
   hsts: { maxAge: 31536000, includeSubDomains: true, preload: false },
 };
+
+// App-wide guard (F1): reject C0 control bytes in any URL segment before routing,
+// so even routes without a params validator can never forward them to Postgres.
+export function assertNoControlCharsInUrl(rawUrl: string): void {
+  if (hasForbiddenControlChars(decodeURIComponent(rawUrl))) throw new ValidationError('Control characters are not allowed');
+}
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -49,8 +57,12 @@ export async function buildApp(): Promise<FastifyInstance> {
     genReqId: () => crypto.randomUUID(),
   });
 
+  app.addHook('onRequest', async (req) => { assertNoControlCharsInUrl(req.raw.url ?? req.url); });
+
   // Bare DELETE/POST with no body must not 400: empty JSON body parses to {}.
-  app.addContentTypeParser('application/json', { parseAs: 'string', bodyLimit: env.BODY_LIMIT }, (_req, body, done) => {
+  app.addContentTypeParser('application/json', { parseAs: 'string', bodyLimit: env.BODY_LIMIT }, (req, body, done) => {
+    // Preserve exact raw bytes for webhook HMAC verification (F5).
+    (req as unknown as { rawBody?: string }).rawBody = body as string;
     const text = (body as string).trim();
     if (!text) return done(null, {} as never);
     try { done(null, JSON.parse(text) as never); } catch { const e = new Error('Bad request') as Error & { statusCode?: number }; e.statusCode = 400; done(e, undefined); }
