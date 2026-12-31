@@ -7,7 +7,7 @@ import { chainService } from './chain.service.js';
 import { sendFromUserWallet } from '../utils/signer.js';
 import { poolDenominations, poolAccountName, requiredConfirmations, explorerTxUrl } from '../config/networks.js';
 import { parseDecimalToBigInt, bigintToDecimalString } from '../utils/money.js';
-import { canonicalAmount, amountsEqual, shuffleIds, debitExact, poolTagWindow, poolTagStep, poolTagSlots } from '../utils/poolMath.mjs';
+import { canonicalAmount, amountsEqual, shuffleIds, debitExact, poolTagWindow, poolTagStep, poolTagSlots, isPrivacyExempt, distinctUsers, privacyDelaySec } from '../utils/poolMath.mjs';
 import { encryptField } from '../utils/cryptoField.js';
 import { ledgerBalanceBigInt, lockWalletAccountTx } from '../utils/ledger.js';
 import { screenAddress } from '../utils/screen.js';
@@ -31,6 +31,49 @@ import { normalizeTxHash, solanaCreditRecordedOnSiblingNetwork } from '../utils/
 type Actor = { id: string; role: Role };
 const isStaff = (a: Actor) => a.role === Role.ADMIN || a.role === Role.MODERATOR;
 export const POOL_OWNER_ID = '__pool__';
+
+/** Persisted per-user privacy preference (User.privacyModeEnabled/Min/Max). */
+export interface PrivacySettings { enabled: boolean; minDelaySec: number; maxDelaySec: number; exempt: boolean }
+export function clampPrivacyRange(minSec: number, maxSec: number): { minDelaySec: number; maxDelaySec: number } {
+  let lo = Math.max(0, Math.floor(Number(minSec) || 0));
+  let hi = Math.max(lo, Math.floor(Number(maxSec) || lo));
+  // Operator clamps: a user may narrow but never widen beyond the env ceiling.
+  const envMax = Math.max(0, Math.floor(Number((env as any).PRIVACY_MAX_DELAY_SEC ?? 604800) || 604800));
+  if (hi > envMax) hi = envMax;
+  if (lo > hi) lo = hi;
+  return { minDelaySec: lo, maxDelaySec: hi };
+}
+export async function getPrivacySettings(userId: string, network: Network, asset: AssetCode): Promise<PrivacySettings> {
+  const u = await prisma.user.findUnique({ where: { id: userId }, select: { privacyModeEnabled: true, privacyMinDelaySec: true, privacyMaxDelaySec: true } });
+  const exempt = isPrivacyExempt(network, asset);
+  if (!u || !u.privacyModeEnabled || exempt) return { enabled: false, minDelaySec: env.PRIVACY_MIN_DELAY_SEC, maxDelaySec: env.PRIVACY_MAX_DELAY_SEC, exempt };
+  const { minDelaySec, maxDelaySec } = clampPrivacyRange(u.privacyMinDelaySec, u.privacyMaxDelaySec);
+  return { enabled: true, minDelaySec, maxDelaySec, exempt: false };
+}
+export async function setPrivacySettings(userId: string, input: { enabled: boolean; minDelaySec?: number; maxDelaySec?: number }) {
+  const range = clampPrivacyRange(input.minDelaySec ?? env.PRIVACY_MIN_DELAY_SEC, input.maxDelaySec ?? env.PRIVACY_MAX_DELAY_SEC);
+  return prisma.user.update({ where: { id: userId }, data: { privacyModeEnabled: input.enabled, privacyMinDelaySec: range.minDelaySec, privacyMaxDelaySec: range.maxDelaySec }, select: { privacyModeEnabled: true, privacyMinDelaySec: true, privacyMaxDelaySec: true } });
+}
+/** Random not-before timestamp for a privacy-mode payout (null when off/exempt). */
+export function privacyNotBefore(s: PrivacySettings, now = new Date()): Date | null {
+  if (!s.enabled || s.exempt) return null;
+  return new Date(now.getTime() + privacyDelaySec(s.minDelaySec, s.maxDelaySec) * 1000);
+}
+/**
+ * Destination-address helper for privacy mode: validates and returns the
+ * DIFFERENT exit address for a payout. The mixer design is asymmetric by
+ * necessity: deposits MUST share one pool address (commingling = anonymity
+ * set), but withdrawals must exit to per-user fresh destinations -- and
+ * privacy mode additionally requires that destination to differ from the
+ * user's own deposit address and from the shared pool address, so no
+ * address reuse links deposit -> pool -> exit.
+ */
+export function assertPrivacyDestination(_network: Network, _asset: AssetCode, toAddress: string, poolAddress: string | null, userDepositAddress: string | null) {
+  const norm = (a: string | null) => (a == null ? null : a.trim().toLowerCase());
+  const t = norm(toAddress);
+  if (poolAddress && t === norm(poolAddress)) throw new ValidationError('Privacy mode: withdrawal destination must not be the shared pool address');
+  if (userDepositAddress && t === norm(userDepositAddress)) throw new ValidationError('Privacy mode: withdrawal destination must differ from your own deposit address (address reuse links deposit -> withdrawal)');
+}
 
 /**
  * Bind the pool hot deposit address without ever stealing a user-owned row.
@@ -136,8 +179,8 @@ async function walletBalanceTx(tx: Prisma.TransactionClient, userId: string, net
 function publicNote(n: { id: string; network: Network; asset: AssetCode; denomination: Prisma.Decimal; commitmentHash: string; status: string; createdAt: Date }) {
   return { id: n.id, network: n.network, asset: n.asset, denomination: n.denomination.toString(), commitmentHash: n.commitmentHash, status: n.status, createdAt: n.createdAt };
 }
-function publicPayout(p: { id: string; network: Network; asset: AssetCode; denomination: Prisma.Decimal; toAddress: string; status: string; txHash: string | null; queuedAt: Date; broadcastAt: Date | null; createdAt: Date }) {
-  return { id: p.id, network: p.network, asset: p.asset, denomination: p.denomination.toString(), toAddress: p.toAddress, status: p.status, txHash: p.txHash, queuedAt: p.queuedAt, broadcastAt: p.broadcastAt, createdAt: p.createdAt };
+function publicPayout(p: { id: string; network: Network; asset: AssetCode; denomination: Prisma.Decimal; toAddress: string; status: string; txHash: string | null; queuedAt: Date; broadcastAt: Date | null; createdAt: Date; notBeforeAt?: Date | null }) {
+  return { id: p.id, network: p.network, asset: p.asset, denomination: p.denomination.toString(), toAddress: p.toAddress, status: p.status, txHash: p.txHash, queuedAt: p.queuedAt, broadcastAt: p.broadcastAt, createdAt: p.createdAt, notBeforeAt: p.notBeforeAt ?? null };
 }
 
 export async function mintPoolNoteTx(tx: Prisma.TransactionClient, a: { userId: string; network: Network; asset: AssetCode; denom: string; source: 'deposit' | 'balance'; depositIntentId?: string; txHash?: string; fundKey?: string; noteStatus?: 'UNSPENT' | 'SWEEPING' }) {
@@ -178,9 +221,11 @@ export async function creditPoolDepositTx(tx: Prisma.TransactionClient, a: { int
 }
 
 export class PoolService {
-  async depositIntent(userId: string, network: Network, asset: AssetCode, denomination: string) {
+  async depositIntent(userId: string, network: Network, asset: AssetCode, denomination: string, privacyMode?: boolean) {
     assertMixerEnabled();
     const denom = denomOf(network, asset, denomination);
+    const priv = await getPrivacySettings(userId, network, asset);
+    const usePrivacy = (privacyMode ?? priv.enabled) && !priv.exempt;
     await prisma.walletAccount.upsert({ where: { userId }, update: {}, create: { userId } });
     // For MONERO, subaddress index 0 is reserved exclusively for the pool.
     // Other chains use HD path index 0 under POOL_OWNER_ID (per-user seed).
@@ -237,8 +282,15 @@ export class PoolService {
       if (!clash) { exactAmount = candidate; break; }
     }
     if (exactAmount == null) throw new ConflictError('Pool deposit tag window full for ' + denom + ' ' + asset + ' (all open-intent tags in use); try again after an open intent expires');
+    // BEST-DESIGN INVARIANT: EVERY mixer deposit goes to the ONE shared
+    // pool address. That shared address IS the anonymity set -- all users'
+    // coins commingle there, so no observer can tell whose coin paid which
+    // payout. Privacy mode must NEVER fork deposits onto per-user
+    // addresses: a unique address per user re-creates the exact
+    // address -> pool link the mixer exists to break. Privacy mode only
+    // randomizes WITHDRAWAL timing (notBeforeAt) and rotates sweep origins.
     const intent = await prisma.depositIntent.create({ data: { userId, depositAddressId: poolAddrRow.id, network, asset, kind: 'POOL', denomination: new Prisma.Decimal(denom), expectedAmount: new Prisma.Decimal(exactAmount), requiredConfirmations: requiredConfirmations(network), expiresAt: new Date(Date.now() + env.DEPOSIT_EXPIRY_MINUTES * 60000) } });
-    return { poolAddress, depositAddress: poolAddress, intentId: intent.id, network, asset, denomination: denom, exactAmount, kind: 'POOL' };
+    return { poolAddress, depositAddress: poolAddress, intentId: intent.id, network, asset, denomination: denom, exactAmount, kind: 'POOL', privacyMode: usePrivacy, derivationIndex: poolIndex };
   }
 
   async fundFromBalance(userId: string, input: { network: Network; asset: AssetCode; denomination: string; idempotencyKey: string }) {
@@ -320,7 +372,8 @@ export class PoolService {
     const { gasReserveFor } = await import('../utils/money.js');
     const reserveBig = gasReserveFor(note0.asset, process.env);
     const denomBig = parseDecimalToBigInt(note0.denomination.toString());
-    const amount = bigintToDecimalString(denomBig > reserveBig ? denomBig - reserveBig : denomBig);
+    if (denomBig <= reserveBig) throw new ValidationError('Pool denomination ' + note0.denomination.toString() + ' ' + note0.asset + ' does not exceed the configured gas reserve (' + bigintToDecimalString(reserveBig) + '); sweeping it would send the exact amount with nothing left for network fees -- lower GAS_RESERVE_' + note0.asset + ' or raise the denomination');
+    const amount = bigintToDecimalString(denomBig - reserveBig);
     let txHash: string;
     try {
       const sent = await walletService.providerRef.send({
@@ -400,7 +453,7 @@ export class PoolService {
     return { notes: notes.map(publicNote), poolStats: stats };
   }
 
-  async withdraw(userId: string, input: { network: Network; asset: AssetCode; denomination: string; noteIds?: string[]; toAddress: string; idempotencyKey: string; totpCode?: string }) {
+  async withdraw(userId: string, input: { network: Network; asset: AssetCode; denomination: string; noteIds?: string[]; toAddress: string; idempotencyKey: string; totpCode?: string; privacyMode?: boolean }) {
     assertMixerEnabled();
     const denom = denomOf(input.network, input.asset, input.denomination);
     if (!isValidAddressForNetwork(input.network, input.toAddress)) throw new ValidationError('Invalid destination address for ' + input.network);
@@ -410,6 +463,18 @@ export class PoolService {
     // USD-denominated velocity caps with tally booking.
     const userRow = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { isBanned: true, bannedUntil: true } });
     if (userRow.isBanned || (userRow.bannedUntil && userRow.bannedUntil > new Date())) throw new ForbiddenError('Account is banned');
+    // Privacy mode (exit side only): destination must be a DIFFERENT address
+    // than the shared pool address and the user's own deposit address.
+    {
+      const privDest = await getPrivacySettings(userId, input.network, input.asset);
+      const usePrivDest = (((input as any).privacyMode ?? privDest.enabled) && !privDest.exempt);
+      if (usePrivDest) {
+        const poolIdx = input.network === Network.MONERO ? XMR_POOL_SUBADDRESS_INDEX : 0;
+        const poolAddrDest = await walletService.providerRef.deriveAddress(POOL_OWNER_ID, input.network, input.asset, poolIdx).catch(() => null);
+        const ownDep = await prisma.depositAddress.findFirst({ where: { userId, network: input.network, asset: input.asset, isActive: true }, select: { address: true } });
+        assertPrivacyDestination(input.network, input.asset, input.toAddress, poolAddrDest, ownDep?.address ?? null);
+      }
+    }
     await prisma.walletAccount.upsert({ where: { userId }, update: {}, create: { userId } });
     screenAddress(input.network, input.toAddress);
     const account = poolAccountName(input.network, input.asset, denom);
@@ -459,9 +524,11 @@ export class PoolService {
       await consumeStepUpTx(tx, userId, totp);
       const claimed = await tx.poolNote.updateMany({ where: { id: { in: ids }, userId, network: input.network, asset: input.asset, denomination: new Prisma.Decimal(denom), status: 'UNSPENT' }, data: { status: 'SPENT', spentAt: new Date() } });
       if (claimed.count !== ids.length) throw new ValidationError('One or more notes are not spendable (already spent, wrong denomination, or not yours)');
+      const privBase = await getPrivacySettings(userId, input.network, input.asset);
+      const priv = { ...privBase, enabled: ((input as any).privacyMode ?? privBase.enabled) && !privBase.exempt };
       const payouts = [];
       for (let i = 0; i < ids.length; i++) {
-        const p = await tx.poolPayout.create({ data: { userId, network: input.network, asset: input.asset, denomination: new Prisma.Decimal(denom), toAddress: input.toAddress, requestKey, idempotencyKey: requestKey + ':' + i } });
+        const p = await tx.poolPayout.create({ data: { userId, network: input.network, asset: input.asset, denomination: new Prisma.Decimal(denom), toAddress: input.toAddress, requestKey, idempotencyKey: requestKey + ':' + i, notBeforeAt: privacyNotBefore(priv) } });
         await tx.poolNote.update({ where: { id: ids[i] }, data: { payoutId: p.id } });
         await ledgerTx(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account, counter: 'pool-payout:' + p.id, amount: denom, asset: input.asset, network: input.network, txRef: p.id, idem: 'pool-spend:' + p.id, memo: 'pool payout debit (note claimed before broadcast)' });
         payouts.push(p);
@@ -479,12 +546,34 @@ export class PoolService {
     return publicPayout(p);
   }
 
-  private async epochReady(network: Network, asset: AssetCode): Promise<{ ready: boolean; queued: number; reason?: string }> {
-    const queued = await prisma.poolPayout.count({ where: { network, asset, status: 'QUEUED' } });
-    if (queued < env.MIXER_MIN_EPOCH_NOTES) return { ready: false, queued, reason: 'Only ' + queued + ' queued payout(s); need MIXER_MIN_EPOCH_NOTES=' + env.MIXER_MIN_EPOCH_NOTES };
-    const oldest = await prisma.poolPayout.findFirst({ where: { network, asset, status: 'QUEUED' }, orderBy: { queuedAt: 'asc' } });
-    if (oldest && oldest.queuedAt.getTime() + env.MIXER_MIN_DELAY_SEC * 1000 > Date.now()) return { ready: false, queued, reason: 'MIXER_MIN_DELAY_SEC=' + env.MIXER_MIN_DELAY_SEC + ' has not elapsed since oldest queued payout' };
-    return { ready: true, queued };
+  private async epochReady(network: Network, asset: AssetCode): Promise<{ ready: boolean; queued: number; distinctUsers?: number; reason?: string }> {
+    const now = new Date();
+    // Eligible = QUEUED and (privacy hold elapsed). Held payouts are simply
+    // not epoch-eligible yet; they never block OTHER users' ready epochs.
+    const eligible = await prisma.poolPayout.findMany({ where: { network, asset, status: 'QUEUED', OR: [{ notBeforeAt: null }, { notBeforeAt: { lte: now } }] }, select: { userId: true, queuedAt: true }, orderBy: { queuedAt: 'asc' }, take: 1000 });
+    const queued = eligible.length;
+    const minDistinct = Math.max(1, env.MIXER_MIN_DISTINCT_USERS || 2);
+    if (queued < env.MIXER_MIN_EPOCH_NOTES) return { ready: false, queued, reason: 'Only ' + queued + ' eligible queued payout(s); need MIXER_MIN_EPOCH_NOTES=' + env.MIXER_MIN_EPOCH_NOTES };
+    // Anonymity set is counted in DISTINCT USERS, not payout rows: two
+    // denomination parts from one user sat in the batch of 2 and settled
+    // with zero cover traffic from anyone else.
+    const users = distinctUsers(eligible.map((p) => p.userId));
+    if (users < minDistinct) return { ready: false, queued, distinctUsers: users, reason: 'Only ' + users + ' distinct user(s) in epoch; need MIXER_MIN_DISTINCT_USERS=' + minDistinct + ' (multiple payouts from one user count once)' };
+    const oldest = eligible[0];
+    if (oldest && oldest.queuedAt.getTime() + env.MIXER_MIN_DELAY_SEC * 1000 > now.getTime()) return { ready: false, queued, distinctUsers: users, reason: 'MIXER_MIN_DELAY_SEC=' + env.MIXER_MIN_DELAY_SEC + ' has not elapsed since oldest queued payout' };
+    return { ready: true, queued, distinctUsers: users };
+  }
+
+  /** Timer entry: settle every ready (network,asset) epoch. Called on an
+   *  interval by the worker loop and by jobService.reconcile so QUEUED
+   *  payouts never wait for other activity or a staff action. */
+  async sweepReadyEpochs(): Promise<number> {
+    const groups = await prisma.poolPayout.groupBy({ by: ['network', 'asset'], where: { status: 'QUEUED' } });
+    let settled = 0;
+    for (const g of groups) {
+      try { if (await this.maybeTriggerEpoch(g.network, g.asset)) settled++; } catch { /* next sweep retries */ }
+    }
+    return settled;
   }
 
   async maybeTriggerEpoch(network: Network, asset: AssetCode) {
@@ -493,14 +582,41 @@ export class PoolService {
     return this.settleEpoch({ id: 'system', role: Role.ADMIN }, network, asset, false);
   }
 
-  async settleEpoch(actor: Actor, network: Network, asset: AssetCode, force = false) {
+  async settleEpoch(actor: Actor, network: Network, asset: AssetCode, force = false, totpCode?: string) {
     assertMixerEnabled();
     walletService.assertAssetOnNetwork(network, asset);
     if (actor.id !== 'system' && !isStaff(actor)) throw new ForbiddenError('Staff only');
-    if (!force) { const r = await this.epochReady(network, asset); if (!r.ready) throw new ValidationError('Epoch not ready: ' + r.reason); }
+    // FORCING an epoch is the most powerful moderator action (it waives the
+    // delay/count minimums and decides WHEN everyone's payouts broadcast).
+    // Admin-only, and a mandatory fresh TOTP step-up consumed inside the
+    // claim transaction below. Moderators may settle READY epochs only.
+    if (force && actor.id !== 'system') {
+      if (actor.role !== Role.ADMIN) throw new ForbiddenError('Only admins may force a mixer epoch (moderators may settle ready epochs)');
+    }
+    const ready = await this.epochReady(network, asset);
+    if (!force && !ready.ready) throw new ValidationError('Epoch not ready: ' + ready.reason);
+    if (force && !ready.ready) {
+      // Force may waive the delay/count minimums but NEVER the anonymity
+      // set: settling one user's parts alone links them trivially.
+      const minDistinct = Math.max(1, env.MIXER_MIN_DISTINCT_USERS || 2);
+      if ((ready.distinctUsers ?? 0) < minDistinct) throw new ValidationError('Refusing forced epoch: ' + ready.reason);
+    }
     const seed = randomBytes(32);
     const claimed = await prisma.$transaction(async (tx) => {
-      const queued = await tx.poolPayout.findMany({ where: { network, asset, status: 'QUEUED' }, orderBy: { queuedAt: 'asc' }, take: 1000 });
+      if (actor.id !== 'system') {
+        // Mandatory staff TOTP for ANY manual epoch settle (force or ready):
+        // fails closed if the staff actor has not enrolled TOTP. The system
+        // timer sweep (actor 'system') is the only exempt caller.
+        const u = await tx.user.findUniqueOrThrow({ where: { id: actor.id }, select: { totpEnabledAt: true, totpSecretEnc: true, totpLastStep: true } });
+        if (!u.totpEnabledAt || !u.totpSecretEnc) throw new ValidationError('Staff TOTP must be enabled before settling a mixer epoch');
+        if (!totpCode) throw new ValidationError('A fresh authenticator code is required to settle a mixer epoch');
+        const check = verifyTotpCode(decryptTotpSecret(u.totpSecretEnc), totpCode, u.totpLastStep);
+        if (!check.matched || check.step === null) throw new ValidationError('Invalid or previously used authenticator code');
+        const consumed = await tx.user.updateMany({ where: { id: actor.id, totpLastStep: u.totpLastStep }, data: { totpLastStep: check.step } });
+        if (consumed.count === 0) throw new ConflictError('Authenticator code was used concurrently; request a new code');
+      }
+      const now = new Date();
+      const queued = await tx.poolPayout.findMany({ where: { network, asset, status: 'QUEUED', OR: [{ notBeforeAt: null }, { notBeforeAt: { lte: now } }] }, orderBy: { queuedAt: 'asc' }, take: 1000 });
       if (!queued.length) throw new ValidationError('No queued pool payouts for ' + network + '/' + asset);
       const batch = await tx.mixerBatch.create({ data: { network, asset, shuffleSeed: seed.toString('hex') } });
       const order = shuffleIds(queued.map((p) => p.id), seed);
@@ -558,7 +674,16 @@ export class PoolService {
     // Retry after an ambiguous failure: prove THIS payout by its signer-recorded
     // exact hash before any re-send (never by a look-alike identical payout).
     if (env.SIGNER_ENABLED) {
-      const discovered = await walletService.discoverOutgoingTx({ userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: p.denomination.toString(), toAddress: p.toAddress, after: p.broadcastAt ?? p.createdAt, correlationId: "pool_" + payoutId }).catch(() => null);
+      // Discovery must expect the NET amount actually sent (denomination
+      // minus the gas reserve), not the full denomination: verifyExactTxHash
+      // compares receivedAmount === expected amount exactly, so expecting
+      // denom would miss a landed payout and a retry would re-send from
+      // the pool (double payout). Mirror the send-amount computation.
+      const { gasReserveFor: discGasReserve } = await import('../utils/money.js');
+      const discReserve = discGasReserve(p.asset, process.env);
+      const discDenomBig = parseDecimalToBigInt(p.denomination.toString());
+      const discAmount = discDenomBig > discReserve ? bigintToDecimalString(discDenomBig - discReserve) : p.denomination.toString();
+      const discovered = await walletService.discoverOutgoingTx({ userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: discAmount, toAddress: p.toAddress, after: p.broadcastAt ?? p.createdAt, correlationId: "pool_" + payoutId }).catch(() => null);
       if (discovered) {
         await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED', txHash: discovered, broadcastAt: p.broadcastAt ?? new Date() } });
         await prisma.$transaction(async (tx) => { if (p.withdrawalId) await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
@@ -574,7 +699,8 @@ export class PoolService {
     const { gasReserveFor: poolGasReserve } = await import('../utils/money.js');
     const payoutGas = poolGasReserve(p.asset, process.env);
     const denomBig2 = parseDecimalToBigInt(p.denomination.toString());
-    const payoutAmount = bigintToDecimalString(denomBig2 > payoutGas ? denomBig2 - payoutGas : denomBig2);
+    if (denomBig2 <= payoutGas) throw new ValidationError('Pool denomination ' + p.denomination.toString() + ' ' + p.asset + ' does not exceed the configured gas reserve (' + bigintToDecimalString(payoutGas) + '); paying it would send the exact amount with nothing left for network fees -- lower GAS_RESERVE_' + p.asset + ' or raise the denomination');
+    const payoutAmount = bigintToDecimalString(denomBig2 - payoutGas);
     const txHash = await sendFromUserWallet({ fromUserId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: payoutAmount, toAddress: p.toAddress, correlationId: "pool_" + payoutId });
     await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED', txHash, broadcastAt: p.broadcastAt ?? new Date() } });
     await prisma.$transaction(async (tx) => { if (p.withdrawalId) await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
@@ -672,7 +798,8 @@ export class PoolService {
           const again = await tx.poolPayout.findUnique({ where: { idempotencyKey: idem } });
           return again;
         }
-        const p = await tx.poolPayout.create({ data: { userId: w.userId, network: w.network, asset: w.asset, denomination: note.denomination, toAddress: w.toAddress, requestKey, idempotencyKey: idem, withdrawalId } });
+        const privAdv = await getPrivacySettings(w.userId, w.network, w.asset);
+        const p = await tx.poolPayout.create({ data: { userId: w.userId, network: w.network, asset: w.asset, denomination: note.denomination, toAddress: w.toAddress, requestKey, idempotencyKey: idem, withdrawalId, notBeforeAt: privacyNotBefore(privAdv) } });
         await tx.poolNote.update({ where: { id: nid }, data: { payoutId: p.id } });
         await ledgerTx(tx, { userId: w.userId, type: LedgerEntryType.WITHDRAWAL, account: poolAccountName(w.network, w.asset, note.denomination.toString()), counter: 'pool-payout:' + p.id, amount: note.denomination.toString(), asset: w.asset, network: w.network, txRef: p.id, idem: 'pool-spend:' + p.id, memo: 'mixed withdrawal pool payout debit (note claimed before broadcast)' });
         return p;

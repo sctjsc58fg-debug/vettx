@@ -4,8 +4,8 @@ import { AuthService } from '../services/auth.service.js';
 import { validate } from '../middleware/validate.js';
 import { authenticate } from '../middleware/auth.js';
 import { env } from '../config/env.js';
-import { registerSchema, loginSchema, refreshSchema, forgotPasswordSchema, resetPasswordSchema, verifyEmailSchema, resendVerificationSchema, verifyTotpSchema, confirmTotpSchema, disableTotpSchema } from '../validators/auth.js';
-import type { RegisterInput, LoginInput, RefreshInput, ForgotPasswordInput, ResetPasswordInput, VerifyEmailInput, ResendVerificationInput, VerifyTotpInput, ConfirmTotpInput, DisableTotpInput } from '../validators/auth.js';
+import { registerSchema, loginSchema, refreshSchema, forgotPasswordSchema, resetPasswordSchema, verifyEmailSchema, resendVerificationSchema, verifyTotpSchema, confirmTotpSchema, disableTotpSchema, enrollTotpSchema } from '../validators/auth.js';
+import type { RegisterInput, LoginInput, RefreshInput, ForgotPasswordInput, ResetPasswordInput, VerifyEmailInput, ResendVerificationInput, VerifyTotpInput, ConfirmTotpInput, DisableTotpInput, EnrollTotpInput } from '../validators/auth.js';
 
 /** Stricter limit for credential endpoints (brute-force / enumeration defence). */
 const authRateLimit = {
@@ -33,7 +33,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Body: VerifyTotpInput }>('/2fa/verify', { ...authRateLimit, preHandler: [validate(verifyTotpSchema)] }, controller.verifyTotp);
 
   app.get('/2fa/status', { preHandler: [authenticate] }, controller.twoFactorStatus);
-  app.post('/2fa/enroll', { ...authRateLimit, preHandler: [authenticate] }, controller.enrollTotp);
+  app.post<{ Body: EnrollTotpInput }>('/2fa/enroll', { ...authRateLimit, preHandler: [authenticate, validate(enrollTotpSchema)] }, controller.enrollTotp);
   app.post<{ Body: ConfirmTotpInput }>('/2fa/confirm', { ...authRateLimit, preHandler: [authenticate, validate(confirmTotpSchema)] }, controller.confirmTotp);
   app.post<{ Body: DisableTotpInput }>('/2fa/disable', { ...authRateLimit, preHandler: [authenticate, validate(disableTotpSchema)] }, controller.disableTotp);
   app.post<{ Body: DisableTotpInput }>('/2fa/recovery-codes/regenerate', { ...authRateLimit, preHandler: [authenticate, validate(disableTotpSchema)] }, controller.regenerateRecoveryCodes);

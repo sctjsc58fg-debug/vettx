@@ -146,6 +146,18 @@ const envSchema = z
     // not feature-flagged. (MIXER_ENABLED env is ignored/removed.)
     MIXER_MIN_EPOCH_NOTES: z.coerce.number().int().min(1).max(10000).default(2),
     MIXER_MIN_DELAY_SEC: z.coerce.number().int().min(0).max(86400).default(60),
+    // A forced/internal epoch still requires at least this many DISTINCT
+    // users among queued payouts (parts from one user never count twice),
+    // unless MIXER_MIN_DISTINCT_USERS=1. See PoolService.epochReady.
+    MIXER_MIN_DISTINCT_USERS: z.coerce.number().int().min(1).max(10000).default(2),
+    // Periodic epoch sweep: how often the worker timer checks QUEUED
+    // payouts and settles ready epochs (so they never sit until other
+    // activity or a staff action). 0 disables the timer.
+    MIXER_EPOCH_SWEEP_SEC: z.coerce.number().int().min(0).max(3600).default(15),
+    // DEAD payout jobs are auto-requeued at most this many times with
+    // backoff before the payout is parked FAILED via failPayout (which
+    // reverses the debit exactly once). 0 = park FAILED on first DEAD.
+    MIXER_PAYOUT_MAX_REQUEUES: z.coerce.number().int().min(0).max(100).default(5),
     ADDRESS_BLOCKLIST: z.string().default(''),
     // --- Custody hardening: claim-first broadcast, velocity, rate limits, KMS, reconciliation ---
     TOTP_STEP_UP_REQUIRED: z.string().optional().transform((v) => v !== 'false'), // fresh TOTP code for withdrawals / payout changes
@@ -155,7 +167,11 @@ const envSchema = z
     // converting with ASSET_USD_PRICES_JSON; unpriced assets fail closed.
     WITHDRAWAL_TX_LIMIT_USD: z.string().default('10000'), // max USD value per withdrawal
     WITHDRAWAL_DAILY_LIMIT_USD: z.string().default('50000'), // max USD value per rolling 24h
-    ASSET_USD_PRICES_JSON: z.string().optional(), // e.g. {"BTC":100000,"ETH":3000,"USDT":1}
+    ASSET_USD_PRICES_JSON: z.string().optional(), // e.g. {"BTC":100000,"ETH":3000,"USDT":1,"XMR":160,"SOL":150,"BNB":600,"USDT":1,"USDC":1}
+    // Owner privacy-delay bounds used when a user has no narrower persisted
+    // range; per-user values live on User.privacyMin/MaxDelaySec.
+    PRIVACY_MIN_DELAY_SEC: z.coerce.number().int().min(0).max(604800).default(300),
+    PRIVACY_MAX_DELAY_SEC: z.coerce.number().int().min(0).max(604800).default(3600),
     // Per-asset signer ceilings (asset units), e.g. SIGNER_MAX_SEND_BTC=2.
     // Dynamic keys (SIGNER_MAX_SEND_<ASSET>) are read directly from
     // process.env by the signer; only the legacy global is schema'd here.

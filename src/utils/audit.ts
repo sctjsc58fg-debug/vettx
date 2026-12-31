@@ -1,7 +1,6 @@
 import { AssetCode, Network, Prisma } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
-import prisma from './prisma.js';
 
 /**
  * Structured audit trail for every ledger write, escrow release, dispute
@@ -54,14 +53,3 @@ export function bindAuditLogger(logger: { info: (o: object, msg: string) => void
   (globalThis as unknown as { __auditLogger?: typeof logger }).__auditLogger = logger;
 }
 
-export async function listAuditLogs(args: { take?: number; actorId?: string; action?: string; orderId?: string }) {
-  return prisma.auditLog.findMany({
-    where: {
-      ...(args.actorId ? { actorId: args.actorId } : {}),
-      ...(args.action ? { action: args.action } : {}),
-      ...(args.orderId ? { orderId: args.orderId } : {}),
-    },
-    orderBy: { createdAt: 'desc' },
-    take: Math.min(200, Math.max(1, args.take ?? 100)),
-  });
-}

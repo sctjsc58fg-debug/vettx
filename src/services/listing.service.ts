@@ -11,9 +11,16 @@ const listingInclude = {
 
 type Actor = { id: string; role: Role };
 
+/** Owner may edit/delete. Staff moderator powers are takedown-only: archive/
+ * delete another user's listing, never rewrite its title/price/terms. */
 function assertCanManage(listing: { sellerId: string }, actor: Actor, action: string): void {
   if (listing.sellerId !== actor.id && actor.role !== Role.ADMIN && actor.role !== Role.MODERATOR) {
     throw new ForbiddenError('You can only ' + action + ' your own listings');
+  }
+}
+function assertStaffContentImmutable(listing: { sellerId: string }, actor: Actor): void {
+  if (listing.sellerId !== actor.id) {
+    throw new ForbiddenError('Staff may takedown (delete/archive) a listing but may not edit another user\'s listing content, price or terms');
   }
 }
 
@@ -50,6 +57,7 @@ export class ListingService {
     const listing = await prisma.listing.findFirst({ where: { id: listingId, deletedAt: null } });
     if (!listing) throw new NotFoundError('Listing not found');
     assertCanManage(listing, actor, 'edit');
+    assertStaffContentImmutable(listing, actor);
 
     if (input.categoryId) {
       const category = await prisma.category.findFirst({ where: { id: input.categoryId, deletedAt: null } });

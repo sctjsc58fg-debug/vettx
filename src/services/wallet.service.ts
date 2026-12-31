@@ -148,7 +148,6 @@ export function activeProvider(): WalletProvider { return new RealWalletProvider
 export class WalletService {
   constructor(private provider: WalletProvider = activeProvider()) {}
   get providerRef() { return this.provider; }
-  setProvider(p: WalletProvider) { this.provider = p; }
   assertEscrowAvailable(): void {
     const provider = this.provider as WalletProvider & { assertEscrowAvailable?: () => void };
     if (typeof provider.assertEscrowAvailable === 'function') {
@@ -195,6 +194,32 @@ export class WalletService {
   async freshDepositAddress(userId: string, network: Network, asset: AssetCode) {
     // Shared-address model: one deposit address per user/network/asset; intents differentiate orders/top-ups.
     return this.getOrCreateDepositAddress(userId, network, asset);
+  }
+  /**
+   * Privacy-mode fresh address: a NEW derivation index per call for this
+   * user/network/asset, bucketed by amount tier so the same tier reuses
+   * its own address while different amounts NEVER share one (address reuse
+   * is what lets an observer link a deposit address -> pool -> exit).
+   * Index layout: base tiers start at 1000 + tier*10000; within a tier a
+   * per-user sequence (count of that user's rows at/above the base) picks
+   * the next free slot. Monero is exempt upstream (already private); the
+   * guard here keeps XMR on its existing globally-unique subaddress path.
+   */
+  async freshAddressForAmount(userId: string, network: Network, asset: AssetCode, derivationIndex: number) {
+    this.assertAssetOnNetwork(network, asset);
+    if (network === Network.MONERO || asset === AssetCode.XMR) return this.getOrCreateDepositAddress(userId, network, asset);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const idx = derivationIndex + attempt;
+      const address = await this.provider.deriveAddress(userId, network, asset, idx);
+      const clash = await prisma.depositAddress.findUnique({ where: { network_address: { network, address } } });
+      if (clash) {
+        if (clash.userId === userId) return clash;
+        continue; // another user's row at this index: take the next slot
+      }
+      try { return await prisma.depositAddress.create({ data: { userId, network, asset, address, derivationIndex: idx } }); }
+      catch { const winner = await prisma.depositAddress.findFirst({ where: { network, address } }); if (winner && winner.userId === userId) return winner; }
+    }
+    throw new Error('Fresh privacy deposit address allocation failed after retries');
   }
   async discoverOutgoingTx(args: { userId: string; network: Network; asset: AssetCode; amount: string; toAddress: string; after: Date; correlationId?: string; expectedTxHash?: string }) {
     const { discoverOutgoingTx } = await import('./discovery.js');

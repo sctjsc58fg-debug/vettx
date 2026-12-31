@@ -158,6 +158,18 @@ model User {
   totpSecretEnc   String?
   totpEnabledAt   DateTime?
   totpLastStep    BigInt?
+  // Optional opt-in privacy mode (persisted; default OFF so existing users
+  // are unchanged). BEST MIXER DESIGN: all mixer deposits go to the ONE
+  // shared pool address (that commingling IS the anonymity set -- per-user
+  // deposit addresses would re-link user -> pool). Privacy mode therefore
+  // acts only on the EXIT side: each payout waits a per-payout RANDOM
+  // delay (PRIVACY_MIN..MAX) before it may enter an epoch, and payouts are
+  // shuffled inside the epoch, so an observer cannot pair deposit timing
+  // with withdrawal timing/amount. Monero is exempt (already private by
+  // design: ring signatures/CT/one-time addresses; delays add nothing).
+  privacyModeEnabled Boolean @default(false)
+  privacyMinDelaySec Int @default(300)
+  privacyMaxDelaySec Int @default(3600)
 
   listings          Listing[]
   sentMessages      Message[]       @relation("SentMessages")
@@ -706,6 +718,10 @@ model Withdrawal {
   // Claim-first broadcast state: set BEFORE any RPC send so a crash cannot re-broadcast.
   broadcastClaimedAt DateTime?
   broadcastAttempts Int @default(0)
+  // Privacy mode snapshot at request time (see User.privacyModeEnabled):
+  // random hold applied before this withdrawal's payouts may epoch.
+  privacyMode      Boolean @default(false)
+  privacyReleaseAt DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@index([userId,status,createdAt(sort:Desc)])
@@ -809,6 +825,10 @@ model PoolPayout {
   withdrawalId   String?
   failureReason  String?
   queuedAt       DateTime         @default(now())
+  // Privacy mode: this payout becomes epoch-eligible at/after this time
+  // (queuedAt + random delay). Ignored unless the owner opted in; always
+  // null for MONERO. Set at creation from the persisted user preference.
+  notBeforeAt    DateTime?
   broadcastAt    DateTime?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
@@ -816,6 +836,7 @@ model PoolPayout {
   @@index([userId, status, createdAt(sort: Desc)])
   @@index([network, asset, status])
   @@index([network, asset, status, queuedAt])
+  @@index([network, asset, status, notBeforeAt])
   @@index([requestKey])
   @@index([batchId])
   @@index([orderId])

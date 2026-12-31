@@ -177,11 +177,18 @@ export class EscrowService {
   async walletBalance(userId: string, network: Network, asset: AssetCode) {
     return bigintToDecimalString(await ledgerBalanceBigInt(prisma, { userId, network, asset }));
   }
-  async topUpIntent(userId: string, network: Network, asset: AssetCode) {
+  async topUpIntent(userId: string, network: Network, asset: AssetCode, privacyMode?: boolean, denomination?: string) {
     await this.ensureWalletAccount(userId); walletService.assertAssetOnNetwork(network, asset);
+    const { getPrivacySettings } = await import('./pool.service.js');
+    const priv = await getPrivacySettings(userId, network, asset);
+    const usePrivacy = (privacyMode ?? priv.enabled) && !priv.exempt;
+    // Top-ups keep the normal per-user address (they are plain balance
+    // deposits, not mixer entries). The mixer anonymity set is the SHARED
+    // pool address used by PoolService.depositIntent -- never fork it.
+    void denomination;
     const addr = await walletService.freshDepositAddress(userId, network, asset);
     const intent = await prisma.depositIntent.create({ data: { userId, depositAddressId: addr.id, network, asset, requiredConfirmations: requiredConfirmations(network), expiresAt: new Date(Date.now() + env.DEPOSIT_EXPIRY_MINUTES * 60000) } });
-    return { depositAddress: addr.address, intentId: intent.id, network, asset, kind: 'TOPUP' };
+    return { depositAddress: addr.address, intentId: intent.id, network, asset, kind: 'TOPUP', privacyMode: usePrivacy, derivationIndex: addr.derivationIndex };
   }
   async claimDepositByTxHash(userId: string, a: { txHash: string; network: Network; asset: AssetCode; intentId?: string }) {
     if (env.CHAIN_PROVIDER !== 'real') throw new ValidationError('Browser txHash claims require CHAIN_PROVIDER=real (mock mode uses signed webhooks)');
@@ -384,7 +391,10 @@ export class EscrowService {
       const _b = await ledgerBalanceBigInt(tx, { userId, asset: input.asset, network: input.network });
       if (_b < amtBig) throw new ValidationError('Insufficient balance (in-transaction recheck): have ' + bigintToDecimalString(_b) + ' need ' + amtStr);
       await this.consumeStepUpTx(tx, userId, totp);
-      const w = await tx.withdrawal.create({ data: { userId, walletAccountId: acct.id, network: input.network, asset: input.asset, amount: new Prisma.Decimal(amtStr), toAddress: input.toAddress, idempotencyKey: input.idempotencyKey, mixed: true } });
+      const { getPrivacySettings, privacyNotBefore } = await import('./pool.service.js');
+      const privW = await getPrivacySettings(userId, input.network, input.asset);
+      const usePrivacyW = (input as any).privacyMode ?? privW.enabled;
+      const w = await tx.withdrawal.create({ data: { userId, walletAccountId: acct.id, network: input.network, asset: input.asset, amount: new Prisma.Decimal(amtStr), toAddress: input.toAddress, idempotencyKey: input.idempotencyKey, mixed: true, privacyMode: usePrivacyW && !privW.exempt, privacyReleaseAt: usePrivacyW ? privacyNotBefore({ ...privW, enabled: true }) : null } });
       // Mint one SWEEPING pool note per denomination part and debit the user
       // available balance per part (pool-fund:<withdrawalId>:<i>), crediting
       // the matching pool account -- exactly the fundFromBalance money model,
@@ -450,6 +460,8 @@ export class EscrowService {
     // coincidence (1 ETH top-up vs waiting 1 ETH order). Order funding
     // requires the explicit setupOrder intent + webhook orderId path.
     const matched = matchIncoming(intents as never, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId });
+    // (Mixer/POOL deposits never reach here: they land on the shared pool
+    // address handled above. This per-user path is top-ups/orders only.)
     if (t.orderId) { const om = matchIncoming(intents as never, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId, intendedOrderId: t.orderId }); if (om?.orderId) return this.processVerifiedDeposit({ orderId: om.orderId as string, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress }); }
     if (matched?.orderId) return this.processVerifiedDeposit({ orderId: matched.orderId as string, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress });
     return this.creditTopUp({ userId, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: matched?.id });
@@ -589,7 +601,7 @@ export class EscrowService {
     // then record hashes. Each withdrawal pays from its owner's derived wallet (real signing).
     // Staff step-up: required when the staff account has TOTP enabled (no partial side effects).
     const claimed = await serializableRetry(async (tx) => {
-      const totp = await this.assertStepUpTx(tx, actor.id, totpCode, false, 'Staff TOTP step-up is required for settlement batches');
+      const totp = await this.assertStepUpTx(tx, actor.id, totpCode, true, 'Staff TOTP step-up is required for settlement batches (staff must have TOTP enrolled)');
       const batch = await tx.settlementBatch.create({ data: { network, asset, memo } });
       let total = 0n; let count = 0; const items: Array<{ id: string; userId: string; amount: string; toAddress: string; broadcastClaimedAt: Date }> = [];
       for (const wid of withdrawalIds) {
@@ -719,6 +731,13 @@ export class EscrowService {
     walletService.assertAssetOnNetwork(network,asset);
     const listing=await prisma.listing.findUnique({where:{id:order.listingId}});
     if(!listing) throw new NotFoundError('Listing not found for order');
+    // Legacy orders created before the snapshot existed reach accept-terms
+    // with fiatPriceSnapshot=null and would fail closed at release. Backfill
+    // from the CURRENT listing price at acceptance time (when terms become
+    // binding) if still null -- instead of ever treating crypto amount as USD.
+    if (!order.fiatPriceSnapshot) {
+      await prisma.order.update({ where: { id: orderId }, data: { fiatPriceSnapshot: listing.price, fiatCurrency: order.fiatCurrency ?? listing.currency } });
+    }
     if(listing.asset && listing.asset!==AssetCode.OTHER && listing.asset!==asset) throw new ValidationError('Proposed escrow asset ' + asset + ' no longer matches listing asset ' + listing.asset + '; seller must re-propose matching terms');
     const amtBig=parseDecimalToBigInt(amount);
     if(listing.minAmount!=null && amtBig < parseDecimalToBigInt(listing.minAmount.toString())) throw new ValidationError('Proposed escrow amount is below the listing minimum ' + listing.minAmount.toString() + ' ' + asset + '; seller must re-propose');
@@ -1141,6 +1160,10 @@ export class EscrowService {
     if(d.status!=='OPEN') throw new ValidationError('Dispute already closed');
     const order = await prisma.order.findUnique({ where: { id: d.orderId } });
     if (!order) throw new NotFoundError('Order not found');
+    // RECUSAL: staff may never resolve a dispute on their OWN order (buyer or
+    // seller). A moderator who is a party could release funds to themselves;
+    // another staff member must decide. Checked before any state change.
+    if (actor.id === order.buyerId || actor.id === order.sellerId) throw new ForbiddenError('Staff cannot resolve a dispute on their own order; recuse and ask another staff member');
     if (order.status !== OrderStatus.DISPUTED) throw new ValidationError('Order is not in DISPUTED status');
 
     // Outcome is explicit and mandatory: there is no silent CANCEL, because
@@ -1177,7 +1200,7 @@ export class EscrowService {
       await prisma.$transaction(async (tx) => {
         await requireLockedEscrowAmount(tx, order, 'release escrow funds to buyer', true);
         // Staff step-up: required when the staff account has TOTP enabled (Part 7).
-        const totp = await this.assertStepUpTx(tx, actor.id, input.totpCode, false, 'Staff TOTP step-up is required for dispute release');
+        const totp = await this.assertStepUpTx(tx, actor.id, input.totpCode, true, 'Staff TOTP step-up is required for dispute release (staff must have TOTP enrolled)');
         const idem = await this.nextReleaseIdem(tx, order.id);
         await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
         await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
@@ -1202,6 +1225,9 @@ export class EscrowService {
     if (outcome === 'REFUND_TO_SELLER') {
       // Funds remain at seller deposit address (custodial). Close ledger lock; no broadcast needed.
       return prisma.$transaction(async (tx) => {
+        // Staff TOTP step-up is MANDATORY for refunds too (was missing):
+        // required=true fails closed when staff has not enrolled TOTP.
+        const totpRefund = await this.assertStepUpTx(tx, actor.id, input.totpCode, true, 'Staff TOTP step-up is required for dispute refund (staff must have TOTP enrolled)');
         await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
         await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
         // Refund ONLY actually-locked funds with a matching lock entry; an
@@ -1215,6 +1241,7 @@ export class EscrowService {
           // subtracts and drove the seller balance to -locked.)
           await ledger(tx, { orderId: order.id, userId: order.sellerId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + order.sellerId + ':available', counter: 'escrow:' + order.id, amount: locked, asset: order.escrowAsset as AssetCode, network: order.escrowNetwork as Network, txRef: 'dispute_refund_' + order.id, idem: 'dispute-refund:' + order.id, memo: 'dispute resolution refund to seller (custodial unlock)' });
         }
+        await this.consumeStepUpTx(tx, actor.id, totpRefund);
         await bump(tx, order.id, OrderStatus.DISPUTED, { status: OrderStatus.CANCELLED });
         await redactPaymentDetails(tx, order.id);
         return tx.dispute.findUniqueOrThrow({ where: { id: disputeId } });
@@ -1362,16 +1389,25 @@ export class EscrowService {
     }
     return { checked: recent.length, reorged, skipped };
   }
+  /**
+   * Top-up / pool reorg entry point by intent id. MUST go through handleReorg:
+   * it re-reads the chain and fails closed (throws) on any RPC outage /
+   * rate-limit / unknown verifier error, reversing ONLY on a definitive
+   * on-chain absence (genuine 404 / reverted / failed tx) or sub-threshold
+   * confirmations. The previous body reversed the ledger unconditionally
+   * with NO chain re-verification, so any future caller wiring a watcher
+   * event here would reverse real deposits whenever the RPC hiccuped.
+   * POOL intents are handled by handleReorg's pool branch (note killed +
+   * pool-account reversal, user available never debited); plain top-ups hit
+   * its single-REVERSAL branch; order-linked intents refuse here -- use
+   * handleReorg(orderId, txHash) so the escrow lock legs unwind correctly.
+   */
   async handleTopUpReorg(intentId: string, txHash: string) {
     const intent = await prisma.depositIntent.findUnique({ where: { id: intentId } });
     if (!intent || intent.status === DepositStatus.REORGED) return { alreadyReorged: true };
-    if ((intent as any).kind === 'POOL') return this.handleReorg('', txHash);
-    const amt = intent.receivedAmount?.toString() ?? '0';
-    await prisma.$transaction(async (tx) => {
-      await ledger(tx,{userId:intent.userId,type:LedgerEntryType.REVERSAL,account:'user:'+intent.userId+':available',counter:'reorg:'+txHash,amount:amt,asset:intent.asset,network:intent.network,txRef:txHash,idem:'reorg-topup:'+txHash,memo:'reorg watcher: top-up credit reversed (tx vanished on-chain)'});
-      await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.REORGED, failureReason: 'reorged out (watcher sweep)' } });
-    });
-    return { reorged: true };
+    if (intent.orderId) throw new ValidationError('handleTopUpReorg is for top-up/pool intents; use handleReorg(orderId, txHash) for order-linked deposits');
+    // Canonical stored txHash keys every reversal (same rule as handleReorg).
+    return this.handleReorg('', intent.txHash ?? txHash);
   }
   /**
    * Re-drive every CONFIRMING deposit intent from its durable DB row.
@@ -1494,7 +1530,15 @@ export class EscrowService {
         if (!o.lockedAmount || parseDecimalToBigInt(o.lockedAmount.toString()) <= 0n) continue;
         const grossAmt = o.lockedAmount.toString();
         const feeStr = tieredReleaseFee(grossAmt, o.fiatPriceSnapshot);
-        const payoutAmt = bigintToDecimalString(parseDecimalToBigInt(grossAmt) - parseDecimalToBigInt(feeStr));
+        // Mirror the claim-time budget (confirmFiatReceived / dispute
+        // release): payout = gross - fee - 2 gas legs. Recomputing
+        // gross - fee here would mismatch the amount the claim actually
+        // booked and sent (and could leave the fee leg unfunded again).
+        const { gasReserveFor } = await import('../utils/money.js');
+        const legGasRec = gasReserveFor(o.escrowAsset, process.env);
+        const budgetedRec = parseDecimalToBigInt(grossAmt) - parseDecimalToBigInt(feeStr) - legGasRec * 2n;
+        if (budgetedRec <= 0n) continue;
+        const payoutAmt = bigintToDecimalString(budgetedRec);
         const dispute = await prisma.dispute.findFirst({ where: { orderId: o.id, status: { in: ['RESOLVED', 'REJECTED'] } }, orderBy: { resolvedAt: 'desc' } });
         const releaseTxHash = await this.broadcastReleaseOrRollback({
           orderId: o.id, sellerId: o.sellerId, buyerId: o.buyerId, network: o.escrowNetwork, asset: o.escrowAsset,

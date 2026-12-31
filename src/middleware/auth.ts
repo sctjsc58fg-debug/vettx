@@ -44,8 +44,3 @@ export function requireRoles(...roles: Role[]) {
   };
 }
 
-export const requireAuth = authenticate;
-/** Pre-handler arrays kept for backwards-compatible route definitions. */
-export const requireAdmin = [authenticate, requireRoles(Role.ADMIN)];
-export const requireModerator = [authenticate, requireRoles(Role.MODERATOR, Role.ADMIN)];
-export const requireUser = [authenticate, requireRoles(Role.USER, Role.MODERATOR, Role.ADMIN)];

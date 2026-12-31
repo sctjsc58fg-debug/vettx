@@ -169,11 +169,31 @@ export class JobService {
     } catch (e) {
       const attempts = job.attempts + 1;
       const dead = attempts >= (job.maxAttempts ?? 5);
+      const errMsg = e instanceof Error ? e.message.slice(0, 500) : 'job failed';
+      if (dead && job.type === 'BROADCAST_POOL_PAYOUT') {
+        // A DEAD payout job must NEVER strand the user debited with no
+        // recovery: auto-requeue with backoff up to MIXER_PAYOUT_MAX_REQUEUES
+        // times (dedupe key coalesces), and only then park the payout
+        // FAILED via failPayout, which reverses the debit exactly once.
+        const payoutId = String((job.payload as any)?.payoutId ?? '');
+        const requeues = Number((job.payload as any)?.requeues ?? 0);
+        const maxRequeues = Math.max(0, env.MIXER_PAYOUT_MAX_REQUEUES ?? 5);
+        if (payoutId && requeues < maxRequeues) {
+          await prisma.backgroundJob.update({ where: { id: job.id }, data: { status: 'DEAD', lastError: errMsg } });
+          await this.enqueue('BROADCAST_POOL_PAYOUT', { payoutId, requeues: requeues + 1 }, 'pool-payout:' + payoutId + ':' + (requeues + 1)).catch(() => undefined);
+          // Reschedule the fresh row with backoff so a flapping RPC is not hammered.
+          await prisma.backgroundJob.updateMany({ where: { dedupeKey: 'pool-payout:' + payoutId + ':' + (requeues + 1), status: 'PENDING' }, data: { nextAttemptAt: new Date(Date.now() + Math.min(300000, 5000 * 2 ** requeues)) } });
+          return true;
+        }
+        await prisma.backgroundJob.update({ where: { id: job.id }, data: { status: 'DEAD', lastError: errMsg } });
+        if (payoutId) await poolService.failPayout(payoutId, 'payout broadcast job exhausted retries and requeues: ' + errMsg).catch(() => undefined);
+        return true;
+      }
       await prisma.backgroundJob.update({
         where: { id: job.id },
         data: {
           status: dead ? 'DEAD' : 'FAILED',
-          lastError: e instanceof Error ? e.message.slice(0, 500) : 'job failed',
+          lastError: errMsg,
           nextAttemptAt: new Date(Date.now() + Math.min(60000, 1000 * 2 ** attempts)),
         },
       });
@@ -206,6 +226,10 @@ export class JobService {
       /* non-fatal */
     }
     try { await this.escrow.sweepReorgedDeposits(); } catch { /* non-fatal: next reconcile retries */ }
+    // Epoch timer: settle ready mixer epochs on a timer (also every
+    // MIXER_EPOCH_SWEEP_SEC below) so QUEUED direct-note payouts never
+    // sit waiting for other activity or a staff settle-epoch call.
+    try { await poolService.sweepReadyEpochs(); } catch { /* non-fatal */ }
 
     return stale.length;
   }
@@ -228,4 +252,12 @@ export function startBackgroundLoops(): void {
   setInterval(() => {
     jobService.reconcile().catch(() => undefined);
   }, 60_000).unref?.();
+  // Dedicated epoch timer (independent of reconcile's 60s cadence): QUEUED
+  // payouts settle as soon as delay + distinct-user minimums are met.
+  const epochMs = Math.max(0, env.MIXER_EPOCH_SWEEP_SEC) * 1000;
+  if (epochMs > 0) {
+    const t = setInterval(() => { poolService.sweepReadyEpochs().catch(() => undefined); }, epochMs);
+    t.unref?.();
+    setTimeout(() => { poolService.sweepReadyEpochs().catch(() => undefined); }, Math.min(epochMs, 5000)).unref?.();
+  }
 }

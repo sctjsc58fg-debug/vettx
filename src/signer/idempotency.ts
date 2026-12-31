@@ -44,7 +44,7 @@ export function payloadHash(p: BroadcastPayload): string {
 }
 
 /** Error codes that POSITIVELY prove nothing was broadcast (refused before signing/sending). */
-export const DEFINITE_NO_BROADCAST_CODES = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'INVALID_DESTINATION', 'CORRELATION_PAYLOAD_MISMATCH', 'TX_HASH_ALREADY_RECORDED']);
+export const DEFINITE_NO_BROADCAST_CODES = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'INVALID_DESTINATION', 'CORRELATION_PAYLOAD_MISMATCH', 'TX_HASH_ALREADY_RECORDED', 'FEE_TOO_HIGH']);
 export function isDefiniteNoBroadcastCode(code: string | undefined): boolean {
   return !!code && DEFINITE_NO_BROADCAST_CODES.has(code);
 }

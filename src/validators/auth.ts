@@ -53,7 +53,8 @@ export const verifyTotpSchema = z
   })
   .strict();
 
-export const confirmTotpSchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from your authenticator app') }).strict();
+export const confirmTotpSchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from your authenticator app'), password: z.string().min(1).max(128) }).strict();
+export const enrollTotpSchema = z.object({ password: z.string().min(1).max(128) }).strict();
 
 export const disableTotpSchema = z
   .object({
@@ -73,5 +74,6 @@ export type VerifyEmailInput = z.infer<typeof verifyEmailSchema>;
 export type ResendVerificationInput = z.infer<typeof resendVerificationSchema>;
 export type VerifyTotpInput = z.infer<typeof verifyTotpSchema>;
 export type ConfirmTotpInput = z.infer<typeof confirmTotpSchema>;
+export type EnrollTotpInput = z.infer<typeof enrollTotpSchema>;
 export type DisableTotpInput = z.infer<typeof disableTotpSchema>;
 export type RegenerateRecoveryInput = z.infer<typeof regenerateRecoverySchema>;

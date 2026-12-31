@@ -7,7 +7,7 @@ const booleanQuery = z
   .union([z.boolean(), z.enum(['true', 'false'])])
   .transform((v) => v === true || v === 'true');
 
-export const updateUserRoleSchema = z.object({ role: z.nativeEnum(Role) }).strict();
+export const updateUserRoleSchema = z.object({ role: z.nativeEnum(Role), totpCode: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit authenticator code').optional() }).strict();
 
 export const banUserSchema = z
   .object({

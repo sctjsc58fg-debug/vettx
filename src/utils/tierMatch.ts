@@ -16,7 +16,6 @@
 //    denomination must never collect another depositor's payment.
 import { parseDecimalToBigInt } from './money.js';
 
-export const AMOUNT_TIERS = ['10', '100', '1000'] as const;
 
 export interface OpenIntentLike { id: string; userId: string; orderId?: string|null; network: string; asset: string; expectedAmount?: unknown; status: string; createdAt?: Date|string; kind?: string|null; expiresAt?: Date|string|null; }
 
@@ -51,4 +50,3 @@ export function matchIncoming(intents: OpenIntentLike[], args: { network: string
   return null;
 }
 
-export function isTierAmount(amount: string): boolean { return (AMOUNT_TIERS as readonly string[]).includes(amount.replace(/\.?0+$/, '') || '0') || amountsEqual(amount, '10') || amountsEqual(amount, '100') || amountsEqual(amount, '1000'); }

@@ -131,6 +131,11 @@ services:
       PLATFORM_FEE_ADDRESSES_JSON: ${PLATFORM_FEE_ADDRESSES_JSON:-{"SEPOLIA":"0x52908400098527886E0F7030069857D2E4169EE7"}}
       MIXER_MIN_EPOCH_NOTES: ${MIXER_MIN_EPOCH_NOTES:-2}
       MIXER_MIN_DELAY_SEC: ${MIXER_MIN_DELAY_SEC:-60}
+      MIXER_MIN_DISTINCT_USERS: ${MIXER_MIN_DISTINCT_USERS:-2}
+      MIXER_EPOCH_SWEEP_SEC: ${MIXER_EPOCH_SWEEP_SEC:-15}
+      MIXER_PAYOUT_MAX_REQUEUES: ${MIXER_PAYOUT_MAX_REQUEUES:-5}
+      PRIVACY_MIN_DELAY_SEC: ${PRIVACY_MIN_DELAY_SEC:-300}
+      PRIVACY_MAX_DELAY_SEC: ${PRIVACY_MAX_DELAY_SEC:-3600}
       ADDRESS_BLOCKLIST: ${ADDRESS_BLOCKLIST:-}
       # Custody hardening controls (see src/config/env.ts)
       RATE_LIMIT_MONEY_MAX: ${RATE_LIMIT_MONEY_MAX:-15}
@@ -165,7 +170,12 @@ services:
       GAS_RESERVE_XRP: ${GAS_RESERVE_XRP:-0.1}
       GAS_RESERVE_XMR: ${GAS_RESERVE_XMR:-0.01}
       # USD withdrawal caps fail closed without a price table (see withdrawalCaps.ts)
-      ASSET_USD_PRICES_JSON: '{"TRX":0.1,"BTC":100000,"ETH":3000}'
+      # USD price table for withdrawal caps: PASSED THROUGH from .env so an
+      # operator-set ASSET_USD_PRICES_JSON actually reaches api/worker/signer
+      # (previously hardcoded here, silently overriding .env; assets not in
+      # the table -- USDT/USDC/SOL/XMR/... -- failed closed and every
+      # withdrawal of theirs was refused).
+      ASSET_USD_PRICES_JSON: ${ASSET_USD_PRICES_JSON:-{\"BTC\":100000,\"ETH\":3000,\"USDT\":1,\"USDC\":1,\"SOL\":150,\"BNB\":600,\"XRP\":0.5,\"TRX\":0.1,\"XMR\":160}}
     depends_on:
       signer:
         condition: service_started
@@ -256,7 +266,12 @@ services:
       GAS_RESERVE_XRP: ${GAS_RESERVE_XRP:-0.1}
       GAS_RESERVE_XMR: ${GAS_RESERVE_XMR:-0.01}
       # USD withdrawal caps fail closed without a price table (see withdrawalCaps.ts)
-      ASSET_USD_PRICES_JSON: '{"TRX":0.1,"BTC":100000,"ETH":3000}'
+      # USD price table for withdrawal caps: PASSED THROUGH from .env so an
+      # operator-set ASSET_USD_PRICES_JSON actually reaches api/worker/signer
+      # (previously hardcoded here, silently overriding .env; assets not in
+      # the table -- USDT/USDC/SOL/XMR/... -- failed closed and every
+      # withdrawal of theirs was refused).
+      ASSET_USD_PRICES_JSON: ${ASSET_USD_PRICES_JSON:-{\"BTC\":100000,\"ETH\":3000,\"USDT\":1,\"USDC\":1,\"SOL\":150,\"BNB\":600,\"XRP\":0.5,\"TRX\":0.1,\"XMR\":160}}
     # NO ports published
     healthcheck:
       disable: true
@@ -320,6 +335,11 @@ services:
       PLATFORM_FEE_ADDRESSES_JSON: ${PLATFORM_FEE_ADDRESSES_JSON:-{}}
       MIXER_MIN_EPOCH_NOTES: ${MIXER_MIN_EPOCH_NOTES:-2}
       MIXER_MIN_DELAY_SEC: ${MIXER_MIN_DELAY_SEC:-60}
+      MIXER_MIN_DISTINCT_USERS: ${MIXER_MIN_DISTINCT_USERS:-2}
+      MIXER_EPOCH_SWEEP_SEC: ${MIXER_EPOCH_SWEEP_SEC:-15}
+      MIXER_PAYOUT_MAX_REQUEUES: ${MIXER_PAYOUT_MAX_REQUEUES:-5}
+      PRIVACY_MIN_DELAY_SEC: ${PRIVACY_MIN_DELAY_SEC:-300}
+      PRIVACY_MAX_DELAY_SEC: ${PRIVACY_MAX_DELAY_SEC:-3600}
       ADDRESS_BLOCKLIST: ${ADDRESS_BLOCKLIST:-}
       RATE_LIMIT_MONEY_MAX: ${RATE_LIMIT_MONEY_MAX:-15}
       RATE_LIMIT_MONEY_WINDOW: ${RATE_LIMIT_MONEY_WINDOW:-1 minute}
@@ -354,7 +374,12 @@ services:
       GAS_RESERVE_XRP: ${GAS_RESERVE_XRP:-0.1}
       GAS_RESERVE_XMR: ${GAS_RESERVE_XMR:-0.01}
       # USD withdrawal caps fail closed without a price table (see withdrawalCaps.ts)
-      ASSET_USD_PRICES_JSON: '{"TRX":0.1,"BTC":100000,"ETH":3000}'
+      # USD price table for withdrawal caps: PASSED THROUGH from .env so an
+      # operator-set ASSET_USD_PRICES_JSON actually reaches api/worker/signer
+      # (previously hardcoded here, silently overriding .env; assets not in
+      # the table -- USDT/USDC/SOL/XMR/... -- failed closed and every
+      # withdrawal of theirs was refused).
+      ASSET_USD_PRICES_JSON: ${ASSET_USD_PRICES_JSON:-{\"BTC\":100000,\"ETH\":3000,\"USDT\":1,\"USDC\":1,\"SOL\":150,\"BNB\":600,\"XRP\":0.5,\"TRX\":0.1,\"XMR\":160}}
     depends_on:
       signer:
         condition: service_started

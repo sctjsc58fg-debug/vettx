@@ -51,12 +51,6 @@ async function signerFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export async function signerHealth(): Promise<{ status: string; networks: string[]; signerEnabled: boolean }> {
-  const res = await fetch(baseUrl() + '/health');
-  if (!res.ok) throw new SignerClientError('BROADCAST_FAILED', 'Signer health HTTP ' + res.status);
-  return (await res.json()) as any;
-}
-
 export async function deriveAddressRemote(args: {
   userId: string;
   network: Network;

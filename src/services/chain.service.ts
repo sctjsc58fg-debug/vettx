@@ -331,8 +331,13 @@ export class ChainService {
       let r: Response; try { r = await fetch(esploraBase + '/tx/' + txHash); } catch (e:any) { throw new RpcOutageError('Esplora fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
       if (!r.ok) { if (r.status === 404) throw new Error('BTC tx not found'); throw new RpcOutageError('Esplora HTTP ' + r.status + ' (not a 404: outage/rate-limit, never proof of absence)'); }
       const tx: any = await r.json();
-      const tipR = await fetch(esploraBase + '/blocks/tip/height').catch(() => null);
-      const tip = tipR?.ok ? Number(await tipR.text()) : null;
+      // A failed tip lookup must NOT default to 0 confirmations: handleReorg
+      // reads confirmations < required as a vanished deposit and would reverse
+      // a real payment on a mere Esplora rate-limit/outage. Fail closed.
+      let tipR: Response; try { tipR = await fetch(esploraBase + '/blocks/tip/height'); } catch (e:any) { throw new RpcOutageError('Esplora tip fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
+      if (!tipR.ok) throw new RpcOutageError('Esplora tip HTTP ' + tipR.status + ' (rate-limit/outage, never proof of absence)');
+      const tip = Number((await tipR.text()).trim());
+      if (!Number.isFinite(tip)) throw new RpcOutageError('Esplora tip height unparseable');
       const confirms = tx.status?.confirmed && tip ? tip - Number(tx.status.block_height) + 1 : 0;
       const parsed = btcOutputsFromEsploraTx(tx, expectedToAddress);
       if (expectedToAddress && parsed.receivedAmount === '0') throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress);
@@ -368,7 +373,9 @@ export class ChainService {
     if (resultCode !== 'tesSUCCESS') throw new Error('XRP tx did not succeed (result=' + (resultCode || 'unknown') + '); refusing to credit');
     const ledger = Number(tx.ledger_index ?? 0);
     let confirms = 0;
-    try { const l = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'ledger', params: [{ ledger_index: 'validated', transactions: false }] }); confirms = Math.max(0, Number(l?.result?.ledger_index ?? ledger) - ledger + 1); } catch { confirms = 1; }
+    // Fail closed: a failed validated-ledger lookup must never fabricate
+    // confirmations=1 (which the reorg sweep reads as a vanished deposit).
+    try { const l = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'ledger', params: [{ ledger_index: 'validated', transactions: false }] }); confirms = Math.max(0, Number(l?.result?.ledger_index ?? ledger) - ledger + 1); } catch (e:any) { throw (e as any)?.code === 'RPC_ERROR' ? e : new RpcOutageError('XRP validated ledger lookup failed: ' + String(e?.message ?? e).slice(0, 200)); }
     // Credit ONLY what was actually delivered. Native XRP amounts are plain
     // STRINGS of drops (IOU amounts are objects with .value): the old code
     // read .value off the string (undefined), fell through to the full
@@ -418,12 +425,26 @@ export class ChainService {
     // The tx object alone proves only that it was submitted. Require the
     // on-chain receipt: contractRet must be present and exactly SUCCESS
     // (REVERT/OUT_OF_ENERGY/etc. moved no native coins into anyone's wallet).
+    // REAL NODE SHAPES (verified live against Nile api.trongrid.io):
+    //  - gettransactionbyid:  { txID, raw_data, ret:[{contractRet:'SUCCESS'}] }  (NO blockNumber)
+    //  - gettransactioninfobyid: { id, blockNumber, receipt:{...} }             (no top-level contractRet for plain transfers)
+    // Some nodes/fixtures put contractRet on info instead. Accept either
+    // location, but require SOME explicit SUCCESS and reject any explicit
+    // non-SUCCESS. Missing everywhere = not yet indexed -> outage (fail closed, retry).
     let info: any; try { info = await tronGetTxInfo(rpc, txHash); } catch (e:any) { if ((e as any)?.code === 'RPC_ERROR') throw e; throw new RpcOutageError('TRON gettransactioninfobyid failed: ' + String(e?.message ?? e).slice(0, 200)); }
-    const contractRet = String(info?.contractRet ?? '');
-    if (!contractRet) throw new RpcOutageError('TRON tx info has no contractRet (tx not yet indexed/confirmed on-chain; outage, not a failed tx)');
+    const contractRet = String(info?.contractRet ?? tx?.ret?.[0]?.contractRet ?? '');
+    if (!contractRet) throw new RpcOutageError('TRON tx has no contractRet on info or tx.ret (not yet indexed/confirmed; outage, not a failed tx)');
     if (contractRet !== 'SUCCESS') throw new Error('TRON tx did not succeed (contractRet=' + contractRet + '); refusing to credit');
-    const now = await tronGetNowBlock(rpc).catch(() => null);
-    const tipNum = Number(now?.block_header?.raw_data?.number ?? 0); const txNum = Number(tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0); const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
+    // Fail closed on the tip lookup too: swallowing it defaulted the tx to
+    // 1 confirmation, which the reorg sweep/handleReorg read as "vanished"
+    // and reversed a real deposit on a mere Tron outage/rate-limit.
+    let now: any; try { now = await tronGetNowBlock(rpc); } catch (e:any) { if ((e as any)?.code === 'RPC_ERROR') throw e; throw new RpcOutageError('TRON getnowblock failed: ' + String(e?.message ?? e).slice(0, 200)); }
+    const tipNum = Number(now?.block_header?.raw_data?.number ?? now?.blockNumber ?? 0);
+    // Block number lives on the INFO object (info.blockNumber) on real nodes;
+    // tx.raw_data.blockNumber exists only in some fixtures. Try info first.
+    const txNum = Number(info?.blockNumber ?? tx.raw_data?.blockNumber ?? tx.blockNumber ?? 0);
+    const tip = txNum>0 ? Math.max(1, tipNum-txNum+1) : 1;
+    if (!tipNum) throw new RpcOutageError('TRON getnowblock has no block number (outage, not proof of absence)');
     // Per-destination outputs for EVERY contract in the tx — never just
     // contract[0]. A multi-transfer Tron tx paying the pool/dust first and
     // the rest elsewhere must credit ONLY what landed on the credited

@@ -17,7 +17,6 @@ export function decryptField(stored: string): string {
   d.setAuthTag(Buffer.from(p[2] as string,'hex'));
   return Buffer.concat([d.update(Buffer.from(p[3] as string,'hex')), d.final()]).toString('utf8');
 }
-export function maskAccount(v: string): string { const d=v.replace(/[^A-Za-z0-9]/g,''); return d.length<=4? '****' : '****'+d.slice(-4); }
 export function hmacHex(secret: string, data: string): string { return createHmac('sha256', secret).update(data).digest('hex'); }
 export function timingSafeEqualHex(a: string, b: string): boolean {
   try { const ba=Buffer.from(a,'hex'), bb=Buffer.from(b,'hex'); if(ba.length!==bb.length||ba.length===0) return false; return timingSafeEqual(ba,bb); } catch { return false; }

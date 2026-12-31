@@ -61,4 +61,3 @@ export function usdValueScaled(asset: AssetCode, amount: string): bigint | null 
   const price = assetUsdPrice(asset); if (price == null) return null;
   return (parseDecimalToBigInt(amount) * price) / 10n ** 18n;
 }
-export function usdValueFromWindow(asset: AssetCode, amountInAsset: string): bigint | null { return usdValueScaled(asset, amountInAsset); }

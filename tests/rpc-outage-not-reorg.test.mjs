@@ -33,6 +33,20 @@ test('Tron: failed info call is an outage, not a failed tx', () => {
   assert.equal(classifyVerifyFailure(new Error('TRON tx did not succeed (contractRet=REVERT)')), 'missing');
 });
 
+test('secondary confirmation lookups fail closed as outages, never fabricate low confirmations', () => {
+  // Esplora tip, Tron getnowblock and XRP validated-ledger lookups used to be
+  // swallowed (.catch(() => null) / confirms=1), defaulting a real tx to
+  // 0-1 confirmations -- which handleReorg/sweep read as "deposit vanished".
+  assert.match(chain, /Esplora tip HTTP /);
+  assert.match(chain, /TRON getnowblock failed/);
+  assert.match(chain, /XRP validated ledger lookup failed/);
+  assert.doesNotMatch(chain, /fetch\(esploraBase \+ '\/blocks\/tip\/height'\)\.catch/);
+  assert.doesNotMatch(chain, /tronGetNowBlock\(rpc\)\.catch/);
+  assert.doesNotMatch(chain, /confirms = 1;/);
+  assert.equal(classifyVerifyFailure(new Error('RPC_ERROR: Esplora tip HTTP 429 (rate-limit/outage, never proof of absence)')), 'rpc-outage');
+  assert.equal(classifyVerifyFailure(new Error('RPC_ERROR: TRON getnowblock failed: fetch failed')), 'rpc-outage');
+});
+
 test('generic RPC helpers throw RpcOutageError on non-OK (TRON + JSON-RPC + XMR wallet)', () => {
   assert.match(chain, /throw new RpcOutageError\('TRON RPC HTTP '/);
   assert.match(chain, /throw new RpcOutageError\('RPC HTTP '/);
@@ -46,6 +60,16 @@ test('reorg sweep + handleReorg classify before reversing (never reverse on outa
   assert.match(sweep, /never reverse/);
   const reorg = escrow.slice(escrow.indexOf('async handleReorg'), escrow.indexOf('async markFiatSent'));
   assert.match(reorg, /classifyVerifyFailure\(e\) !== 'missing'/);
+});
+
+test('handleTopUpReorg routes through handleReorg (re-verifies, never reverses blind)', () => {
+  const body = escrow.slice(escrow.indexOf('async handleTopUpReorg'), escrow.indexOf('async sweepConfirmingDeposits'));
+  assert.match(body, /this\.handleReorg\('', intent\.txHash \?\? txHash\)/);
+  assert.match(body, /intent\.orderId/);
+  // The old body wrote a REVERSAL directly with no chain re-verification:
+  // an RPC outage anywhere upstream would have reversed a real top-up.
+  assert.doesNotMatch(body, /LedgerEntryType\.REVERSAL/);
+  assert.doesNotMatch(body, /status: DepositStatus\.REORGED/);
 });
 
 test('classifier: HTTP/transport wording wins over "not found" substrings', () => {

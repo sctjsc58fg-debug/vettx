@@ -190,6 +190,58 @@ export function resolvePoolDenomination(intent, receivedAmount, denominations) {
   return { denomination: fits[0].raw, expectedAmount: exp };
 }
 
+/**
+ * Privacy-mode helpers (pure, node:test). Monero is EXEMPT: XMR already
+ * gives sender/receiver unlinkability (ring signatures, stealth/one-time
+ * addresses, RingCT), so a fresh address or random hold adds nothing there
+ * and only delays funds. Every other network is pseudonymous, so timing
+ * and amount correlation are real link vectors this opt-in addresses.
+ */
+export function isPrivacyExempt(network, asset) {
+  return String(network) === 'MONERO' || String(asset) === 'XMR';
+}
+/** Distinct-user count: two parts from one user count ONCE toward an epoch. */
+export function distinctUsers(userIds) {
+  return new Set((userIds ?? []).map((u) => String(u))).size;
+}
+export function epochAnonymityReady(userIds, minDistinct) {
+  return distinctUsers(userIds) >= Math.max(1, Number(minDistinct) || 1);
+}
+/** Random delay in [minSec, maxSec] (inclusive) from a supplied rng in [0,1). */
+export function privacyDelaySec(minSec, maxSec, rng) {
+  const lo = Math.max(0, Math.floor(Number(minSec) || 0));
+  const hi = Math.max(lo, Math.floor(Number(maxSec) || lo));
+  const r = rng == null ? Math.random() : Number(rng);
+  const frac = Number.isFinite(r) ? Math.min(0.999999, Math.max(0, r)) : 0;
+  return lo + Math.floor(frac * (hi - lo + 1));
+}
+/**
+ * Amount-tier bucket for fresh-address derivation: same tier reuses its
+ * address index, different tiers NEVER share one, so an observer cannot
+ * link a small deposit address to a large withdrawal via address reuse.
+ * Tier = index of the denomination in the sorted denomination list
+ * (for top-ups without a denomination, bucket by magnitude: 0 for <1,
+ * else floor(log10(amount)) capped at 18).
+ */
+export function amountTierIndex(amount, denominations) {
+  let big;
+  try { big = parseDecimalToBigInt(String(amount)); } catch { return 0; }
+  if (big <= 0n) return 0;
+  if (Array.isArray(denominations) && denominations.length) {
+    let best = -1;
+    for (let i = 0; i < denominations.length; i++) {
+      let d; try { d = parseDecimalToBigInt(String(denominations[i])); } catch { continue; }
+      if (d <= big) best = i;
+    }
+    if (best >= 0) return best;
+  }
+  const whole = big / (10n ** 18n);
+  if (whole < 1n) return 0;
+  let tier = 0; let v = whole;
+  while (v >= 10n) { tier++; v /= 10n; }
+  return Math.min(18, tier + 1);
+}
+
 export function debitExact(balance, denomination) {
   const d = parseDecimalToBigInt(denomination);
   if (d <= 0n) return null;

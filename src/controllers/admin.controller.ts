@@ -12,7 +12,7 @@ export class AdminController {
   };
 
   updateRole = async (request: FastifyRequest<{ Params: { id: string }; Body: UpdateUserRoleInput }>, reply: FastifyReply) => {
-    const user = await this.adminService.updateUserRole(request.user!, request.params.id, request.body.role);
+    const user = await this.adminService.updateUserRole(request.user!, request.params.id, request.body.role, (request.body as any).totpCode);
     return reply.send({ success: true, data: user });
   };
 

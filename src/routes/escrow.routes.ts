@@ -8,7 +8,7 @@ import { verifyWebhookSignature } from '../utils/cryptoField.js';
 import { z } from 'zod'; import { Network, AssetCode, Role } from '@prisma/client';
 import { paginationSchema } from '../utils/pagination.js';
 import { topUpSchema, claimDepositSchema, withdrawalSchema, batchSchema, depositAddressSchema, payoutAddressSchema, paymentDetailsSchema, fiatSentSchema, confirmFiatSchema, disputeSchema, disputeProofSchema, resolveDisputeSchema, discussionPostSchema } from '../validators/escrow.js';
-import { poolDepositIntentSchema, poolFundSchema, poolWithdrawSchema, poolSettleSchema } from '../validators/pool.js';
+import { poolDepositIntentSchema, poolFundSchema, poolWithdrawSchema, poolSettleSchema, privacySettingsSchema } from '../validators/pool.js';
 
 const escrowRate={config:{rateLimit:{max:60,timeWindow:'1 minute',keyGenerator:(r:{ip:string})=>r.ip}}};
 // ISSUE 6: tighter per-authenticated-user limit on money-moving / custody endpoints.
@@ -50,6 +50,8 @@ export async function escrowRoutes(app:FastifyInstance):Promise<void> {
   app.get('/wallet/withdrawals',{preHandler:[authenticate]}, async(req,res)=>c.myWithdrawals(req as never,res as never));
   app.post('/admin/settlement-batches',{preHandler:[authenticate,requireRoles(Role.MODERATOR,Role.ADMIN),validate(batchSchema)],...moneyRate}, async(req,res)=>c.createBatch(req as never,res as never));
   app.get('/admin/settlement-batches',{preHandler:[authenticate,requireRoles(Role.MODERATOR,Role.ADMIN)]}, async(req,res)=>c.listBatches(req as never,res as never));
+  app.get('/wallet/privacy-settings',{preHandler:[authenticate]}, async(req,res)=>c.getPrivacySettings(req as never,res as never));
+  app.put('/wallet/privacy-settings',{preHandler:[authenticate,validate(privacySettingsSchema)],...moneyRate}, async(req,res)=>c.setPrivacySettings(req as never,res as never));
   app.post('/wallet/pool/deposit-intent',{preHandler:[authenticate,validate(poolDepositIntentSchema)],...moneyRate}, async(req,res)=>c.poolDepositIntent(req as never,res as never));
   app.post('/wallet/pool/fund-from-balance',{preHandler:[authenticate,validate(poolFundSchema)],...moneyRate}, async(req,res)=>c.poolFundFromBalance(req as never,res as never));
   app.get('/wallet/pool/notes',{preHandler:[authenticate]}, async(req,res)=>c.poolNotes(req as never,res as never));

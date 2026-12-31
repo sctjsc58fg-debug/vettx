@@ -20,8 +20,18 @@ if [ "$ATTEMPTS" -ge 30 ]; then
   exit 1
 fi
 
-echo "Syncing database schema (db push from prisma/schema.prisma)..."
-npx prisma db push --skip-generate --accept-data-loss
+echo "Applying database schema..."
+# NEVER --accept-data-loss on every boot: that silently drops columns/tables
+# on any schema drift. Prefer real migrations when they exist; fall back to
+# a lossless db push (fails closed on destructive drift instead of dropping
+# data). Generate migrations with: npx prisma migrate dev --name <change>
+if [ -d prisma/migrations ] && [ -n "$(ls -A prisma/migrations 2>/dev/null | grep -v migration_lock)" ]; then
+  echo "Running prisma migrate deploy..."
+  npx prisma migrate deploy --skip-generate || npx prisma db push --skip-generate
+else
+  echo "No migrations directory yet; using lossless db push (add migrations before production)."
+  npx prisma db push --skip-generate
+fi
 
 # Partial indexes / DDL Prisma cannot express in schema.prisma (idempotent).
 if [ -f scripts/schema-extra.sql ]; then

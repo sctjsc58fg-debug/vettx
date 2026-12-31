@@ -240,9 +240,19 @@ export class AuthService {
    * Every code path burns the matched step (replay defence) and every
    * state change revokes refresh sessions. */
 
-  async startTotpEnrollment(userId: string) {
+  /** A stolen session token can otherwise enroll the ATTACKER's authenticator
+   * (user has no TOTP yet, so there is no second factor to check). Requiring
+   * the account password at BOTH start and confirm means a bare session
+   * hijack is not enough to take over the second factor too. */
+  private async assertPassword(user: { passwordHash: string }, password?: string): Promise<void> {
+    if (!password) throw new ValidationError('Your account password is required for this security-sensitive action');
+    const ok = await verifyPassword(user.passwordHash, password).catch(() => false);
+    if (!ok) throw new UnauthorizedError('Invalid password');
+  }
+  async startTotpEnrollment(userId: string, password?: string) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user || user.deletedAt) throw new NotFoundError('User not found');
+    await this.assertPassword(user, password);
     if (user.totpEnabledAt) throw new ConflictError('Authenticator app already enabled');
     const secret = generateTotpSecretBase32();
     await prisma.user.update({
@@ -256,9 +266,10 @@ export class AuthService {
     };
   }
 
-  async confirmTotpEnrollment(userId: string, code: string) {
+  async confirmTotpEnrollment(userId: string, code: string, password?: string) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user || user.deletedAt) throw new NotFoundError('User not found');
+    await this.assertPassword(user, password);
     if (user.totpEnabledAt) throw new ConflictError('Authenticator app already enabled');
     if (!user.totpSecretEnc) throw new ValidationError('Start enrollment first (POST /2fa/enroll)');
     const secret = decryptTotpSecret(user.totpSecretEnc);
@@ -275,6 +286,10 @@ export class AuthService {
       await tx.totpRecoveryCode.createMany({
         data: normalizedHashInput.map((h) => ({ codeHash: hashToken(recoveryCodeHashInput(h)), userId })),
       });
+      // Enrollment changed the account's second factor: every live refresh
+      // session dies now (the confirming device's access token expires
+      // naturally; it must log in again with password + TOTP).
+      await tx.refreshToken.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
     });
     // Raw recovery codes are returned exactly once, here.
     return { enabled: true, recoveryCodes: raw };

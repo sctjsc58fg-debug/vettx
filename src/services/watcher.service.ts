@@ -189,13 +189,12 @@ export class DepositWatcher {
         // only_confirmed+onlyTo already scopes this to inbound confirmed
         // transfers; when a ret block is present it must be SUCCESS
         // (failed transfers move no coins -- ChainService re-verifies too).
-        const ret = String(t?.ret?.[0]?.contractRet ?? ''); if (ret && ret !== 'SUCCESS') continue;
+        const ret = String(t?.contractRet ?? t?.ret?.[0]?.contractRet ?? ''); if (ret && ret !== 'SUCCESS') continue;
         if (t?.raw_data?.contract?.some?.((c: any) => c?.type && c.type !== 'TransferContract')) continue;
-        await this.enqueueDetected({ txHash: hash, network: Network.TRON, asset: AssetCode.TRX, toAddress: a.address, receivedAmount: '0', confirmations: Number(t?.blockNumber ? 1 : 0) }); found++;
+        await this.enqueueDetected({ txHash: hash, network: Network.TRON, asset: AssetCode.TRX, toAddress: a.address, receivedAmount: '0', confirmations: Number((t?.blockNumber ?? t?.raw_data?.blockNumber) ? 1 : 0) }); found++;
       }
     }
     return found;
   }
 }
 export const depositWatcher = new DepositWatcher();
-export async function scanOnce(): Promise<number> { return depositWatcher.scanAll(); }
