@@ -88,6 +88,72 @@ const envSchema = z
     ESPLORA_API_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     DEPOSIT_SCAN_INTERVAL_SEC: z.coerce.number().int().min(5).max(3600).default(30),
     DEPOSIT_SCAN_BLOCKS: z.coerce.number().int().min(10).max(100000).default(2000),
+    // Event-driven first (Alchemy Notify webhooks); polling is a bounded hot-set
+    // retry/safety layer plus a slow full sweep. All can be tuned or disabled.
+    DEPOSIT_POLL_ENABLED: z.string().optional().transform((v) => v !== 'false'),
+    DEPOSIT_HOT_WINDOW_SEC: z.coerce.number().int().min(60).max(86400).default(1800),
+    DEPOSIT_FULL_SWEEP_INTERVAL_SEC: z.coerce.number().int().min(60).max(86400).default(600),
+    DEPOSIT_SCAN_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
+    DEPOSIT_EVM_BLOCK_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(4),
+    DEPOSIT_SCAN_MAX_BLOCKS_PER_TICK: z.coerce.number().int().min(10).max(2000).default(200),
+    // --- Event-driven detection (webhook-primary; polling is the fallback) ---
+    // EVM fallback path: 'alchemy' uses alchemy_getAssetTransfers per hot address
+    // (one indexed query per watched address, no full-block walks). 'block' keeps
+    // the legacy eth_getBlockByNumber(full txs) walk. Auto: Alchemy when the RPC
+    // is an Alchemy URL, else block walk. Override with DEPOSIT_EVM_SCAN_MODE.
+    DEPOSIT_EVM_SCAN_MODE: z.enum(['auto', 'alchemy', 'block']).default('auto'),
+    // Per-address alchemy_getAssetTransfers cap per tick (pages of 1000).
+    DEPOSIT_EVM_TRANSFERS_PER_ADDRESS: z.coerce.number().int().min(1).max(10000).default(50),
+    // Extra confirmation lag subtracted from head before querying transfers, so
+    // a reorg cannot make us enqueue-then-miss a vanished tx (ChainService also
+    // re-verifies, this just avoids wasted jobs).
+    DEPOSIT_EVM_CONFIRMATION_LAG: z.coerce.number().int().min(0).max(1000).default(0),
+    // Non-EVM webhook hints (BTC mempool.space-style relays, TRON TronGrid/
+    // QuickNode-style relays, XRP validated-ledger relays). Every hint is
+    // signature-verified and re-verified on-chain before credit; the pollers
+    // in watcher.service.ts remain the fallback. Empty = route disabled (401).
+    CHAIN_WEBHOOK_SECRET: z.string().trim().optional(),
+    CHAIN_WEBHOOK_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),
+    // XRP validated-transaction stream (xrpl.js WebSocket subscribe). Off unless
+    // XRP_WS_URL is set; reconnects with backoff and replays the poll gap.
+    XRP_STREAM_ENABLED: z.string().optional().transform((v) => v === 'true'),
+    // QuickNode Webhooks/Streams (TRON mainnet+Nile, XRPL, BTC wallet-filter
+    // templates): POST /api/escrow/webhooks/quicknode. Signature is hex
+    // HMAC-SHA256(securityToken, X-QN-Nonce + X-QN-Timestamp + rawBody) — no
+    // separators, token used as UTF-8 text (QUICKNODE_WEBHOOK_SECRET). Optional
+    // timestamp tolerance (0 = off; unit of X-QN-Timestamp is undocumented, and
+    // retries/replays resend original headers, so default off). Empty = 401.
+    QUICKNODE_WEBHOOK_SECRET: z.string().trim().optional(),
+    QUICKNODE_WEBHOOK_TOLERANCE_SEC: z.coerce.number().int().min(0).max(86400).default(0),
+    // QuickNode RPC endpoints for ETH/BSC/Sepolia/Solana (full per-endpoint
+    // URLs from the QuickNode dashboard incl. the token path segment — unlike
+    // Alchemy there is no single key-in-URL pattern, one URL per chain/cluster).
+    // When set alongside ALCHEMY_API_KEY, RPC calls ROTATE between providers
+    // (round-robin per call/tick) and a provider that answers 429/outage is
+    // cooled down, so neither quota takes all the hits.
+    QUICKNODE_RPC_URL_ETHEREUM: z.string().trim().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    QUICKNODE_RPC_URL_SEPOLIA: z.string().trim().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    QUICKNODE_RPC_URL_BSC: z.string().trim().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    QUICKNODE_RPC_URL_SOLANA: z.string().trim().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    QUICKNODE_RPC_URL_SOLANA_DEVNET: z.string().trim().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
+    // 'auto' = rotate across every configured provider (explicit pin,
+    // Alchemy, QuickNode); pin one provider by setting the others' mode here.
+    RPC_PROVIDER_MODE: z.enum(['auto', 'alchemy', 'quicknode', 'explicit']).default('auto'),
+    // Seconds a provider is skipped after a 429/rate-limit response, and after
+    // other RPC failures (doubles up to 5min, then the other provider serves).
+    RPC_RATE_LIMIT_COOLDOWN_SEC: z.coerce.number().int().min(5).max(3600).default(60),
+    RPC_FAILURE_COOLDOWN_SEC: z.coerce.number().int().min(1).max(3600).default(15),
+    // --- Alchemy free tier (https://dashboard.alchemy.com/) ---
+    // ALCHEMY_API_KEY: free RPC + data API key; used to derive RPC URLs for
+    // Sepolia/Ethereum/BSC/Solana mainnet+devnet.
+    // ALCHEMY_NOTIFY_AUTH_TOKEN: Notify API management token (webhook sync script).
+    // ALCHEMY_WEBHOOK_SIGNING_KEY(S): verify X-Alchemy-Signature on inbound events.
+    ALCHEMY_API_KEY: z.string().trim().optional(),
+    ALCHEMY_NOTIFY_AUTH_TOKEN: z.string().trim().optional(),
+    ALCHEMY_WEBHOOK_URL: z.string().trim().optional(),
+    ALCHEMY_WEBHOOK_SIGNING_KEY: z.string().trim().optional(),
+    ALCHEMY_WEBHOOK_SIGNING_KEYS_JSON: z.string().optional(),
+    ALCHEMY_WEBHOOK_IDS_JSON: z.string().optional(),
     SIGNER_ENABLED: z.string().optional().transform((v) => v === 'true'),
     SIGNER_URL: z.string().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid SIGNER_URL'}).optional(),
     SIGNER_SHARED_SECRET: z.string().min(32).optional(),
@@ -251,6 +317,20 @@ const envSchema = z
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['PLATFORM_FEE_ADDRESSES_JSON'], message: 'PLATFORM_FEE_ADDRESSES_JSON must be a JSON object mapping network -> address' });
       }
     }
+    for (const field of ['ALCHEMY_WEBHOOK_SIGNING_KEYS_JSON', 'ALCHEMY_WEBHOOK_IDS_JSON'] as const) {
+      const raw = data[field];
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+        for (const [k, v] of Object.entries(parsed)) {
+          if (!k || typeof v !== 'string' || !v) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: field + ' must map non-empty string keys to non-empty string values' });
+        }
+      } catch (e) {
+        if (e instanceof z.ZodError) throw e;
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: field + ' must be a JSON object of string -> string' });
+      }
+    }
     if (data.RATE_LIMIT_MONEY_MAX >= data.RATE_LIMIT_MAX) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['RATE_LIMIT_MONEY_MAX'], message: 'RATE_LIMIT_MONEY_MAX must be tighter than RATE_LIMIT_MAX' });
     }
@@ -271,6 +351,21 @@ const envSchema = z
     const solDev = (data.SOLANA_DEVNET_RPC_URL || '').trim().replace(/\/+$/, '');
     if (solMain && solDev && solMain === solDev) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SOLANA_DEVNET_RPC_URL'], message: 'SOLANA_RPC_URL and SOLANA_DEVNET_RPC_URL must differ: SOLANA and SOLANA_DEVNET share derived addresses and signatures, so one RPC URL lets a single-cluster tx credit on both networks (devnet SOL minted as mainnet SOLANA)' });
+    }
+    // Same guard for the QuickNode pair (and cross-pairs): one QuickNode
+    // endpoint pasted for both clusters would serve both networks from a
+    // single cluster. Runtime back-stop: solanaRpcUrlsCollide() in networks.ts
+    // unions every provider URL (explicit + Alchemy + QuickNode) per network.
+    const qnMain = (data.QUICKNODE_RPC_URL_SOLANA || '').trim().replace(/\/+$/, '');
+    const qnDev = (data.QUICKNODE_RPC_URL_SOLANA_DEVNET || '').trim().replace(/\/+$/, '');
+    if (qnMain && qnDev && qnMain === qnDev) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['QUICKNODE_RPC_URL_SOLANA_DEVNET'], message: 'QUICKNODE_RPC_URL_SOLANA and QUICKNODE_RPC_URL_SOLANA_DEVNET must differ (separate QuickNode endpoints per Solana cluster; one shared endpoint lets a single-cluster tx credit on both networks)' });
+    }
+    if (qnMain && solDev && qnMain === solDev) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['QUICKNODE_RPC_URL_SOLANA'], message: 'QUICKNODE_RPC_URL_SOLANA must differ from SOLANA_DEVNET_RPC_URL (different clusters)' });
+    }
+    if (qnDev && solMain && qnDev === solMain) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['QUICKNODE_RPC_URL_SOLANA_DEVNET'], message: 'QUICKNODE_RPC_URL_SOLANA_DEVNET must differ from SOLANA_RPC_URL (different clusters)' });
     }
     if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['JWT_REFRESH_SECRET'], message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET' });

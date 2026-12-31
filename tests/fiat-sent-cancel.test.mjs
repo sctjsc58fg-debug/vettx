@@ -15,20 +15,21 @@ const escrowSrc = readFileSync(new URL('../src/services/escrow.service.ts', impo
 const cancelBlock = escrowSrc.split('async cancelOrder')[1].split('async expireOrder')[0];
 
 test('cancelOrder refuses FIAT_SENT for both parties, before and inside the tx', () => {
-  assert.ok(cancelBlock.includes('if(order.status===OrderStatus.FIAT_SENT) throw new ValidationError'));
-  assert.ok(cancelBlock.includes('if(fresh && fresh.status===OrderStatus.FIAT_SENT) throw new ValidationError'));
+  // Source was re-formatted (spaces around ===); assert the guards semantically.
+  assert.match(cancelBlock, /if \(order\.status === OrderStatus\.FIAT_SENT\)\s*throw new ValidationError/);
+  assert.match(cancelBlock, /if \(fresh && fresh\.status === OrderStatus\.FIAT_SENT\)\s*throw new ValidationError/);
   assert.ok(cancelBlock.includes('neither party can cancel'));
 });
 
 test('cancel refund now only applies from CRYPTO_LOCKED', () => {
-  assert.ok(cancelBlock.includes('const lockedAmt = (order.status===OrderStatus.CRYPTO_LOCKED)'));
-  assert.ok(!cancelBlock.includes('order.status===OrderStatus.FIAT_SENT) ? (order.lockedAmount'));
+  assert.match(cancelBlock, /const lockedAmt = \(order\.status === OrderStatus\.CRYPTO_LOCKED\)/);
+  assert.ok(!cancelBlock.includes('OrderStatus.FIAT_SENT) ? (order.lockedAmount'));
 });
 
 test('dispute remains the only escape from FIAT_SENT besides release/auto-release', () => {
   assert.ok(escrowSrc.includes('async openDispute'));
   assert.ok(escrowSrc.includes("throw new ValidationError('Release only from FIAT_SENT')"));
-  assert.ok(escrowSrc.includes("if (order.status !== OrderStatus.FIAT_SENT) return { skipped: true"));
+  assert.match(escrowSrc, /if \(order\.status !== OrderStatus\.FIAT_SENT\)\s*return \{ skipped: true/);
 });
 
 // Historical flagging migrations were removed with the move to a single

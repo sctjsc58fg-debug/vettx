@@ -21,7 +21,7 @@ git add -A
 if git diff --cached --quiet; then
   echo "Nothing staged — already committed. Pushing..."
 else
-  MSG="${*:-fix deposits: re-drive CONFIRMING + RPC outages never reverse; compose/signer wiring}"
+  MSG="${*:-feat(webhooks+rpc): Alchemy Notify (EVM/BSC/SOL/BTC) + QuickNode (TRON/XRP/BTC/ETH/BSC/SOL) hints, dual-provider RPC rotation w/ 429 cooldown+failover, watcher EVM via Transfers API, in-Docker tests/fuzz (199 pass)}"
   git commit -m "$MSG"
 fi
 

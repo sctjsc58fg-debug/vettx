@@ -5,6 +5,8 @@ import { validate } from '../middleware/validate.js'; import { authenticate, req
 import { env } from '../config/env.js'; import prisma from '../utils/prisma.js';
 import { jobService } from '../services/job.service.js';
 import { verifyWebhookSignature } from '../utils/cryptoField.js';
+import { isNativeActivity, parseChainHint, parseQuickNodeHints, PRISMA_NETWORK_BY_ALCHEMY, verifyAlchemySignature, verifyChainHintSignature, verifyQuickNodeSignature } from '../config/alchemy.js';
+import { depositWatcher } from '../services/watcher.service.js';
 import { z } from 'zod'; import { Network, AssetCode, Role } from '@prisma/client';
 import { paginationSchema, cuidParamSchema, providerParamSchema, uuidParamSchema } from '../utils/pagination.js';
 import { topUpSchema, claimDepositSchema, withdrawalSchema, batchSchema, depositAddressSchema, payoutAddressSchema, fiatSentSchema, confirmFiatSchema, disputeSchema, disputeProofSchema, resolveDisputeSchema, discussionPostSchema } from '../validators/escrow.js';
@@ -62,7 +64,129 @@ export async function escrowRoutes(app:FastifyInstance):Promise<void> {
   app.get('/admin/pool/epochs',{preHandler:[authenticate,requireRoles(Role.MODERATOR,Role.ADMIN),validate(paginationSchema,'query')]}, async(req,res)=>c.poolEpochs(req as never,res as never));
   app.get('/admin/pool/epochs/:id/payouts',{preHandler:[authenticate,requireRoles(Role.MODERATOR,Role.ADMIN),validate(uuidParamSchema,'params'),validate(paginationSchema,'query')]}, async(req,res)=>c.poolEpochPayouts(req as never,res as never));
   app.post('/admin/pool/settle-epoch',{preHandler:[authenticate,requireRoles(Role.MODERATOR,Role.ADMIN),validate(poolSettleSchema)],...moneyRate}, async(req,res)=>c.poolSettleEpoch(req as never,res as never));
-  // --- Webhook: NO JWT, signature+timestamp+replay REQUIRED. Raw body needed for HMAC.
+  // --- Alchemy Notify webhook (event-driven deposit detection; free tier). ---
+  // Route must be registered BEFORE /webhooks/:provider. X-Alchemy-Signature is
+  // HMAC-SHA256 over the exact raw body using the per-webhook signing key.
+  // Valid events only enqueue DEPOSIT_SCAN_TRANSFER hints; EscrowService
+  // re-verifies on-chain via ChainService before any credit.
+  app.post('/webhooks/alchemy',{...webhookRate}, async(req,res)=>{
+    const raw=typeof (req as unknown as {rawBody?:unknown}).rawBody==='string'?(req as unknown as {rawBody:string}).rawBody:(typeof req.body==='string'?req.body:JSON.stringify(req.body??{}));
+    const sig=String(req.headers['x-alchemy-signature']??'');
+    if(!env.ALCHEMY_WEBHOOK_SIGNING_KEY && !env.ALCHEMY_WEBHOOK_SIGNING_KEYS_JSON) return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'Alchemy webhook signing key not configured'}});
+    let payload: any; try{payload=JSON.parse(raw);}catch{return res.status(400).send({success:false,error:{code:'BAD_REQUEST',message:'Invalid JSON'}});}
+    if(!payload||typeof payload!=='object') return res.status(400).send({success:false,error:{code:'BAD_REQUEST',message:'Invalid webhook payload'}});
+    const webhookId=String(payload.webhookId??'');
+    if(!verifyAlchemySignature(raw,sig,webhookId||undefined)) return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'Invalid Alchemy webhook signature'}});
+    // Respond 200 (Alchemy retries non-200 on Free/PAYG for up to 10 min).
+    if(String(payload.type??'')!=='ADDRESS_ACTIVITY') return res.status(200).send({success:true,data:{ignored:true}});
+    const mapped=PRISMA_NETWORK_BY_ALCHEMY[String(payload.event?.network??'')];
+    if(!mapped) return res.status(200).send({success:true,data:{ignored:true,reason:'unsupported network'}});
+    const activities=Array.isArray(payload.event?.activity)?payload.event.activity:[];
+    const isBtc=String(payload.event?.network??'').startsWith('BITCOIN');
+    let accepted=0;
+    for(const [i,a] of activities.entries()){
+      // BTC Address Activity (beta): entries are per tracked address with
+      // address/txid/direction/netValue/status/removed; incoming + positive
+      // net only (self/outgoing and reorg-removed entries never enqueue).
+      if(isBtc){
+        if(a?.removed===true||String(a?.status??'').toLowerCase()==='removed') continue;
+        if(String(a?.direction??'').toLowerCase()!=='incoming') continue;
+        const net=BigInt(String(a?.netValue??'0').split('.')[0]||'0');
+        if(net<=0n) continue;
+        const eventId=(String(payload.id??webhookId)+':'+i).slice(0,128);
+        const ev=await prisma.webhookEvent.upsert({where:{provider_eventId:{provider:'alchemy',eventId}},update:{},create:{provider:'alchemy',eventId,network:mapped.network,topic:'ADDRESS_ACTIVITY_BTC',rawPayload:a as never,signatureVerified:true}});
+        if(ev.status==='PROCESSED') continue;
+        const txHash=String(a.txid??''); const toAddress=String(a.address??'');
+        if(!txHash||!toAddress) continue;
+        await depositWatcher.enqueueDetected({txHash,network:mapped.network,asset:mapped.asset,toAddress,receivedAmount:'0',confirmations:Number(a?.confirmations??0)});
+        accepted++;
+        continue;
+      }
+      if(!isNativeActivity(a)) continue;
+      const eventId=(String(payload.id??webhookId)+':'+i).slice(0,128);
+      const ev=await prisma.webhookEvent.upsert({where:{provider_eventId:{provider:'alchemy',eventId}},update:{},create:{provider:'alchemy',eventId,network:mapped.network,topic:'ADDRESS_ACTIVITY',rawPayload:a as never,signatureVerified:true}});
+      if(ev.status==='PROCESSED') continue;
+      const txHash=String(a.hash??''); const toAddress=String(a.toAddress??'');
+      if(!txHash||!toAddress) continue;
+      await depositWatcher.enqueueDetected({txHash,network:mapped.network,asset:mapped.asset,toAddress,receivedAmount:'0',confirmations:0});
+      accepted++;
+    }
+    return res.status(200).send({success:true,data:{accepted}});
+  });
+  // --- QuickNode Webhooks/Streams (TRON/XRP/BTC templates): X-QN-* signed. ---
+  // One signed channel for QN Webhooks (template-filtered wallet/contract
+  // events) and Streams webhook destinations. Trust model identical to the
+  // Alchemy/chain-hint routes: hints only, ChainService re-verifies on-chain.
+  app.post('/webhooks/quicknode',{...webhookRate}, async(req,res)=>{
+    const raw=typeof (req as unknown as {rawBody?:unknown}).rawBody==='string'?(req as unknown as {rawBody:string}).rawBody:(typeof req.body==='string'?req.body:JSON.stringify(req.body??{}));
+    const secret=env.QUICKNODE_WEBHOOK_SECRET;
+    if(!secret) return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'QuickNode webhook secret not configured'}});
+    const nonce=String(req.headers['x-qn-nonce']??'');
+    const ts=String(req.headers['x-qn-timestamp']??'');
+    const sig=String(req.headers['x-qn-signature']??'');
+    if(!verifyQuickNodeSignature(raw,nonce,ts,sig,secret)) return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'Invalid QuickNode webhook signature'}});
+    let payload: any; try{payload=JSON.parse(raw);}catch{return res.status(400).send({success:false,error:{code:'BAD_REQUEST',message:'Invalid JSON'}});}
+    const hints=parseQuickNodeHints(payload);
+    let accepted=0;
+    for(const [i,h] of hints.entries()){
+      const eventId=String(h.eventKey||(req.headers['x-qn-nonce']??'')+':'+h.txHash+':'+i).slice(0,128);
+      const ev=await prisma.webhookEvent.upsert({where:{provider_eventId:{provider:'quicknode',eventId}},update:{},create:{provider:'quicknode',eventId,network:h.network,topic:'QUICKNODE_HINT',rawPayload:h as never,signatureVerified:true}});
+      if(ev.status==='PROCESSED') continue;
+      // Cross-provider dedupe: Alchemy Notify may already have hinted the same
+      // tx — enqueueDetected canonicalises the hash and jobService coalesces
+      // on 'scan:<network>:<txHash>', so the same deposit from both providers
+      // can only ever become one job (and one credit). No early skip here.
+      await depositWatcher.enqueueDetected({txHash:h.txHash,network:h.network,asset:h.asset,toAddress:h.toAddress,receivedAmount:'0',confirmations:0});
+      accepted++;
+    }
+    return res.status(200).send({success:true,data:{accepted}});
+  });
+  // --- Non-EVM chain hints (BTC / TRON / XRP): signature-verified, hint-only. ---
+  // Providers with no native push (mempool.space/Esplora has no webhooks,
+  // TronGrid has no address webhooks) are fronted by a relay the operator
+  // controls (mempool.space WebSocket -> relay, QuickNode/TronHook TRON
+  // stream, ValidationCloud/Chainstack XRPL stream, or any forwarder that
+  // signs "<ts>.<rawBody>" with CHAIN_WEBHOOK_SECRET). Alchemy Notify does
+  // not cover BTC/TRON/XRP/XMR, so these routes close that gap without
+  // trusting the hint: every accepted event only enqueues the same
+  // DEPOSIT_SCAN_TRANSFER hint the pollers use, and ChainService
+  // re-verifies the tx on-chain before any credit. Dedicated paths are
+  // registered BEFORE /webhooks/:provider so 'bitcoin'/'tron'/'xrp' are
+  // never swallowed by the generic provider route.
+  const chainHintHandler = (expectedNetwork: string) => async (req: any, res: any) => {
+    const raw = typeof (req as unknown as {rawBody?:unknown}).rawBody==='string'?(req as unknown as {rawBody:string}).rawBody:(typeof req.body==='string'?req.body:JSON.stringify(req.body??{}));
+    const secret = env.CHAIN_WEBHOOK_SECRET;
+    if (!secret) return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'Chain webhook secret not configured'}});
+    const sig = String(req.headers['x-chain-signature'] ?? req.headers['x-webhook-signature'] ?? req.headers['x-alchemy-signature'] ?? '');
+    const tsHeader = String(req.headers['x-chain-timestamp'] ?? req.headers['x-webhook-timestamp'] ?? '');
+    const ts = tsHeader ? Number(tsHeader) : undefined;
+    if (ts !== undefined && (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now()/1000) - ts) > env.CHAIN_WEBHOOK_TOLERANCE_SEC)) {
+      return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'Stale chain webhook timestamp'}});
+    }
+    if (!verifyChainHintSignature(raw, sig, secret, ts)) {
+      return res.status(401).send({success:false,error:{code:'UNAUTHORIZED',message:'Invalid chain webhook signature'}});
+    }
+    let payload: any; try { payload = JSON.parse(raw); } catch { return res.status(400).send({success:false,error:{code:'BAD_REQUEST',message:'Invalid JSON'}}); }
+    // Accept a single hint or a batch {events:[...]} / [...] from relays.
+    const hints: any[] = Array.isArray(payload) ? payload : (Array.isArray(payload?.events) ? payload.events : [payload]);
+    let accepted = 0;
+    for (const [i, h] of hints.entries()) {
+      const parsed = parseChainHint(h);
+      if (!parsed) continue;
+      if (parsed.network !== expectedNetwork) continue;
+      const provider = 'chain:' + expectedNetwork.toLowerCase();
+      const eventId = String(h?.eventId ?? h?.event_id ?? h?.id ?? (parsed.txHash + ':' + i)).slice(0, 128);
+      const ev = await prisma.webhookEvent.upsert({ where: { provider_eventId: { provider, eventId } }, update: {}, create: { provider, eventId, network: parsed.network, topic: 'CHAIN_HINT', rawPayload: h as never, signatureVerified: true } });
+      if (ev.status === 'PROCESSED') continue;
+      await depositWatcher.enqueueDetected({ txHash: parsed.txHash, network: parsed.network, asset: parsed.asset, toAddress: parsed.toAddress, receivedAmount: '0', confirmations: 0 });
+      accepted++;
+    }
+    return res.status(200).send({success:true,data:{accepted}});
+  };
+  app.post('/webhooks/bitcoin', {...webhookRate}, chainHintHandler('BITCOIN'));
+  app.post('/webhooks/tron', {...webhookRate}, chainHintHandler('TRON'));
+  app.post('/webhooks/xrp', {...webhookRate}, chainHintHandler('XRP'));
+  // --- Generic webhook: NO JWT, signature+timestamp+replay REQUIRED. Raw body needed for HMAC.
   app.post('/webhooks/:provider',{...webhookRate, preHandler:[validate(providerParamSchema,'params')]}, async(req,res)=>{
     const provider=String((req.params as {provider:string}).provider);
     const raw=typeof (req as unknown as {rawBody?:unknown}).rawBody==='string'?(req as unknown as {rawBody:string}).rawBody:(typeof req.body==='string'?req.body:JSON.stringify(req.body??{}));

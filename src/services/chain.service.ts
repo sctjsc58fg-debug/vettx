@@ -7,7 +7,7 @@ function isNotFoundErr(e: any): boolean { return e instanceof TransactionNotFoun
 import { sepolia, mainnet, bsc } from 'viem/chains';
 import { Network, AssetCode } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import { rpcUrlFor, SOLANA_GENESIS_HASHES, solanaRpcUrlsCollide } from '../config/networks.js';
+import { rpcUrlFor, rpcProvidersRotating, advanceRpcRotation, noteRpcSuccessForUrl, noteRpcRateLimited, noteRpcFailureForUrl, isRpcRateLimitError, SOLANA_GENESIS_HASHES, solanaRpcUrlsCollide } from '../config/networks.js';
 
 /** One Tron full-node HTTP call (REST path, NOT JSON-RPC). */
 async function tronPost(rpc: string, path: string, body: unknown): Promise<any> {
@@ -211,8 +211,17 @@ function scaleDown(raw: bigint, decimals: number): string {
 async function fetchJson(url: string, body: unknown): Promise<any> {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
   if (!r.ok) throw new RpcOutageError('RPC HTTP ' + r.status);
-  return r.json();
+  return await r.json().catch(() => ({}) as any);
 }
+export function noteRpcOutcomeForUrl(network?: Network, url?: string, ok?: boolean, rateLimited?: boolean) {
+  if (!network || !url) return;
+  try {
+    if (ok) noteRpcSuccessForUrl(network, url);
+    else if (rateLimited) noteRpcRateLimited(network, url);
+    else noteRpcFailureForUrl(network, url);
+  } catch { /* rotation bookkeeping must never break verification */ }
+}
+export { isRpcRateLimitError };
 const solanaGenesisCache = new Map<string, string>();
 // In-flight genesis lookups, keyed by RPC URL: two concurrent verifies must
 // not race two getGenesisHash calls for one URL (the second write would
@@ -259,10 +268,34 @@ export class ChainService {
     throw new Error('Unsupported network for verification: ' + network);
   }
   private async verifyEvm(network: Network, txHash: string, expectedAsset?: AssetCode): Promise<VerifiedTx> {
-    const rpc = rpcUrlFor(network); if (!rpc) throw new Error('RPC URL not configured for ' + network);
     const nativeAsset = network === Network.BSC ? AssetCode.BNB : AssetCode.ETH;
     if (expectedAsset && expectedAsset !== nativeAsset) throw new Error('Only native EVM asset ' + nativeAsset + ' is supported on ' + network);
     const chain = network === Network.SEPOLIA ? sepolia : network === Network.BSC ? bsc : mainnet;
+    // Dual-provider failover: try Alchemy / QuickNode (rotated start) in turn.
+    // A 429 or outage on one provider cools it down and the OTHER provider
+    // answers this same verification — never a hard failure just because the
+    // first pick was rate-limited. Genuine not-found/reverted errors are
+    // authoritative from whichever provider answered and are NOT retried.
+    const providers = rpcProvidersRotating(network);
+    advanceRpcRotation(network);
+    if (!providers.length) throw new Error('RPC URL not configured for ' + network);
+    let lastErr: any;
+    for (const p of providers) {
+      try {
+        const v = await this.verifyEvmVia(p.url, network, chain, txHash, nativeAsset);
+        noteRpcSuccessForUrl(network, p.url);
+        return v;
+      } catch (e: any) {
+        if (isRpcRateLimitError(e) || e?.code === 'RPC_ERROR') {
+          if (isRpcRateLimitError(e)) noteRpcRateLimited(network, p.url); else noteRpcFailureForUrl(network, p.url);
+          lastErr = e; continue;
+        }
+        throw e;
+      }
+    }
+    throw lastErr instanceof RpcOutageError ? lastErr : new RpcOutageError('All EVM RPC providers failed for ' + network + ': ' + String(lastErr?.message ?? lastErr).slice(0, 200));
+  }
+  private async verifyEvmVia(rpc: string, network: Network, chain: any, txHash: string, nativeAsset: AssetCode): Promise<VerifiedTx> {
     const client = createPublicClient({ chain, transport: http(rpc) });
     const actualChainId = await client.getChainId();
     if (actualChainId !== chain.id) throw new Error('Configured RPC chain ID mismatch for ' + network + ': expected ' + chain.id + ', received ' + actualChainId);
@@ -277,7 +310,31 @@ export class ChainService {
     return { txHash: canonicalTxHashFromChain(network, tx.hash, txHash), receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress: tx.to, asset: nativeAsset, fromAddress: tx.from };
   }
   private async verifySolana(network: Network, txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
-    const rpc = rpcUrlFor(network); if (!rpc) throw new Error('Solana RPC not configured for ' + network);
+    // Dual-provider failover across Alchemy / QuickNode (rotated start).
+    // Genesis pinning (assertSolanaCluster) runs per provider inside
+    // verifySolanaVia, so a wrong-cluster endpoint can never verify here;
+    // a 429/outage cools that provider down and the other answers instead.
+    // solanaRpcUrlsCollide() guards the shared-URL double credit.
+    const providers = rpcProvidersRotating(network);
+    advanceRpcRotation(network);
+    if (!providers.length) throw new Error('Solana RPC not configured for ' + network);
+    let lastErr: any;
+    for (const p of providers) {
+      try {
+        const v = await this.verifySolanaVia(p.url, network, txHash, expectedToAddress);
+        noteRpcSuccessForUrl(network, p.url);
+        return v;
+      } catch (e: any) {
+        if (isRpcRateLimitError(e) || e?.code === 'RPC_ERROR') {
+          if (isRpcRateLimitError(e)) noteRpcRateLimited(network, p.url); else noteRpcFailureForUrl(network, p.url);
+          lastErr = e; continue;
+        }
+        throw e;
+      }
+    }
+    throw lastErr instanceof RpcOutageError ? lastErr : new RpcOutageError('All Solana RPC providers failed for ' + network + ': ' + String(lastErr?.message ?? lastErr).slice(0, 200));
+  }
+  private async verifySolanaVia(rpc: string, network: Network, txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     // Hard stop on the shared-RPC double credit: with both networks on one
     // URL every downstream check (addresses, signatures) is identical for
     // SOLANA and SOLANA_DEVNET, so a devnet tx would verify as mainnet.

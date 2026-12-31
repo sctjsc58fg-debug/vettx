@@ -1,6 +1,8 @@
 
-// Offline? Runs inside api container against http://127.0.0.1:3000 . Zero-balance throwaway accounts only.
-const BASE='http://127.0.0.1:3000';
+// Runs inside Docker (dev service on the compose network) or inside the api
+// container. API_BASE overrides the default loopback (e.g. http://api:3000).
+// Zero-balance throwaway accounts only.
+const BASE=process.env.API_BASE||'http://127.0.0.1:3000';
 async function req(method,path,body,token,extra){
   const h={...(extra||{})}; if(token) h.Authorization='Bearer '+token;
   let payload; if(body!==undefined){ if(!h['Content-Type']) h['Content-Type']='application/json'; payload=(typeof body==='string')?body:JSON.stringify(body); }

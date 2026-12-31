@@ -37,6 +37,9 @@ async function main(): Promise<void> {
   if (env.CHAIN_PROVIDER === 'real') {
     const tick = () => { depositWatcher.scanAll().catch((e) => console.error('[worker] deposit scan failed:', e instanceof Error ? e.message : String(e))); };
     scanTimer = setInterval(tick, Math.max(5, env.DEPOSIT_SCAN_INTERVAL_SEC) * 1000);
+    // XRP validated-tx stream is opt-in (XRP_STREAM_ENABLED=true); the poll
+    // above remains the gap-fill/backstop either way.
+    if (env.XRP_STREAM_ENABLED) { depositWatcher.subscribeXrpStream().catch((e) => console.error('[worker] xrp stream failed:', e instanceof Error ? e.message : String(e))); }
     scanTimer.unref?.();
     setTimeout(tick, 3000).unref?.();
   }

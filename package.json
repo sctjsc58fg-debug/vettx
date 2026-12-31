@@ -20,7 +20,8 @@
     "audit": "npm audit --omit=dev",
     "signer": "tsx src/signer/server.ts",
     "signer:dev": "tsx watch src/signer/server.ts",
-    "start:signer": "node dist/signer/server.js"
+    "start:signer": "node dist/signer/server.js",
+    "alchemy:webhooks": "node scripts/alchemy-webhook-sync.mjs"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

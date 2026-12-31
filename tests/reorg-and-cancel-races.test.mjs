@@ -10,7 +10,7 @@ const reorg=escrow.slice(escrow.indexOf('async handleReorg'), escrow.indexOf('as
 test('pool reorg kills note + reverses pool account, never debits user',()=>{
   assert.match(reorg,/kind === 'POOL'/);
   assert.match(reorg,/reorg-pool:/);
-  assert.match(reorg,/poolAccountName\(intent\.network,intent\.asset,noteAmt\)/);
+  assert.match(reorg,/poolAccountName\(intent\.network, intent\.asset, noteAmt\)/);
   assert.match(reorg,/status: 'SWEEP_FAILED'/);
   assert.match(reorg,/already SPENT/);
 });
@@ -18,7 +18,7 @@ test('late deposit reorg single reversal on available (no lock legs)',()=>{
   assert.match(reorg,/isLateDeposit/);
   assert.match(reorg,/hasLockLeg/);
   assert.match(reorg,/reorg-late:/);
-  assert.match(reorg,/account:'user:'\+intent\.userId\+':available'/);
+  assert.match(reorg,/account: 'user:' \+ intent\.userId \+ ':available'/);
 });
 test('verifyEvm: outage is RpcOutageError, genuine miss is not-found/reverted',()=>{
   assert.match(chain,/RpcOutageError/);
@@ -38,7 +38,7 @@ test('shared wallet lock used by both debit paths before balance read',()=>{
 });
 test('seller cannot cancel CRYPTO_LOCKED before fiatExpiresAt; buyer can',()=>{
   const cancel=escrow.slice(escrow.indexOf('async cancelOrder'), escrow.indexOf('async expireOrder'));
-  assert.match(cancel,/role==='seller'/);
+  assert.match(cancel,/role === 'seller'/);
   assert.match(cancel,/fiatExpiresAt/);
   assert.match(cancel,/Seller cannot cancel a CRYPTO_LOCKED/);
   assert.ok((cancel.match(/Seller cannot cancel a CRYPTO_LOCKED/g)||[]).length>=2, 'guard pre-tx and in-tx');

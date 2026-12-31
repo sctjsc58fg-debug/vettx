@@ -27,7 +27,11 @@ echo "Applying database schema..."
 # data). Generate migrations with: npx prisma migrate dev --name <change>
 if [ -d prisma/migrations ] && [ -n "$(ls -A prisma/migrations 2>/dev/null | grep -v migration_lock)" ]; then
   echo "Running prisma migrate deploy..."
-  npx prisma migrate deploy --skip-generate || npx prisma db push --skip-generate
+  # NOTE: `migrate deploy` has no --skip-generate flag (removed in Prisma 6.19;
+  # passing it made deploy fail on EVERY boot and silently fall back to db push,
+  # leaving no migration history). Deploy never generates a client; db push keeps
+  # --skip-generate (valid there) for the legacy no-history fallback.
+  npx prisma migrate deploy || npx prisma db push --skip-generate
 else
   echo "No migrations directory yet; using lossless db push (add migrations before production)."
   npx prisma db push --skip-generate

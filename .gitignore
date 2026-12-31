@@ -10,3 +10,7 @@ coverage/
 .eslintcache
 .env*
 !.env.example
+# AI tooling folders (also excluded from Docker builds via .dockerignore)
+.claude/
+.agents/
+skills-lock.json

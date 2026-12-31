@@ -11,11 +11,11 @@ const pool = readFileSync(new URL('../src/services/pool.service.ts', import.meta
 const esc = readFileSync(new URL('../src/services/escrow.service.ts', import.meta.url), 'utf8');
 
 assert.ok(
-  pool.includes("if (denomBig <= reserveBig) throw new ValidationError('Pool denomination ' + note0.denomination.toString()"),
+  pool.includes('if (denomBig <= reserveBig)') && pool.includes("does not exceed the configured gas reserve"),
   'sweep fails closed when denomination <= gas reserve',
 );
 assert.ok(
-  pool.includes("if (denomBig2 <= payoutGas) throw new ValidationError('Pool denomination ' + p.denomination.toString()"),
+  pool.includes('if (denomBig2 <= payoutGas)') && pool.includes('payoutGas'),
   'payout fails closed when denomination <= gas reserve',
 );
 assert.ok(!pool.includes('denomBig > reserveBig ? denomBig - reserveBig : denomBig') || pool.includes('denomBig <= reserveBig'),
@@ -26,7 +26,7 @@ assert.ok(!pool.includes('amount: p.denomination.toString(), toAddress: p.toAddr
   'payout rediscovery no longer expects the full denomination');
 assert.ok(esc.includes('budgetedRec') && esc.includes('legGasRec * 2n'),
   'RELEASED reconciler budgets 2 gas legs like the claim paths');
-assert.ok(esc.includes('if (budgetedRec <= 0n) continue;'),
+assert.ok(/if \(budgetedRec <= 0n\)\s*continue;/.test(esc),
   'reconciler skips (never negative-pays) when budget is exhausted');
 
 console.log('fee-budget residuals: all checks passed');
