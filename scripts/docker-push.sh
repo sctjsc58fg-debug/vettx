@@ -36,6 +36,8 @@ esac
 
 printf 'GitHub username: '
 read -r GH_USER
+# Windows terminals can leave a trailing CR on the line; strip it or auth fails.
+GH_USER="$(printf %s "$GH_USER" | tr -d '\r')"
 printf 'GitHub PAT (hidden, input scope): '
 stty -sane 2>/dev/null || true
 # Read without echo where possible.
@@ -46,7 +48,9 @@ if stty -echo 2>/dev/null; then
 else
   IFS= read -r GH_PAT
 fi
+GH_PAT="$(printf %s "$GH_PAT" | tr -d '\r')"
 [ -n "$GH_USER" ] && [ -n "$GH_PAT" ] || { echo "Username and PAT are required."; exit 1; }
+echo "Pushing as $GH_USER ..."
 
 # Push with the credential in the URL for THIS invocation only (not persisted ,
 # not echoed). git is told not to print the remote URL on failure paths.
