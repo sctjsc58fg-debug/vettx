@@ -45,8 +45,10 @@ test('requestWithdrawal rejects non-exact amounts before any debit', () => {
 test('mixed withdrawal mints SWEEPING notes and debits per part (no direct send)', () => {
   const req = escrow.split('async requestWithdrawal')[1].split('async handleScanTransfer')[0];
   assert.ok(req.includes("noteStatus: 'SWEEPING'"));
-  assert.ok(req.includes("idem: 'pool-fund:mixed-withdrawal:'"));
-  assert.ok(req.includes("idem: 'pool-fund-credit:mixed-withdrawal:'"));
+  // Batched path: the same per-part idempotency keys, set on explicit rows.
+  assert.ok(req.includes("idempotencyKey: 'pool-fund:mixed-withdrawal:' + w.id + ':' + i"));
+  assert.ok(req.includes("idempotencyKey: 'pool-fund-credit:mixed-withdrawal:' + w.id + ':' + i"));
+  assert.ok(req.includes('tx.escrowLedgerEntry.createMany({ data: ledgerRows })'), 'ledger rows inserted in one batch');
   assert.ok(req.includes('mixed: true'));
   assert.ok(req.includes("enqueue('ADVANCE_MIXED_WITHDRAWAL'"));
   assert.ok(!req.includes("enqueue('BROADCAST_WITHDRAWAL'"));
@@ -80,8 +82,12 @@ test('parent reversal never double-credits parts already restored per-note', () 
 });
 
 test('job layer drives ADVANCE_MIXED_WITHDRAWAL', () => {
-  assert.ok(job.includes("case 'ADVANCE_MIXED_WITHDRAWAL'"));
+  // Routing is lane-based now (queueForType -> laneForType), so the handler
+  // dispatch is the proof the job layer drives it; it lands in the submit lane
+  // on the withdrawal's chain queue.
+  assert.ok(job.includes("job.type === 'ADVANCE_MIXED_WITHDRAWAL'"));
   assert.ok(job.includes('advanceMixedWithdrawal'));
+  assert.ok(job.includes('export function laneForType('));
 });
 
 test('reconciler re-drives stuck mixed rows and excludes them from direct discovery', () => {

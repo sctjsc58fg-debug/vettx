@@ -231,7 +231,7 @@ export class WalletService {
     const e: any = err;
     const code = String(e?.code ?? '');
     const msg = String(e?.message ?? err ?? '');
-    const definiteCodes = new Set(['INVALID_ADDRESS', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION', 'TX_HASH_ALREADY_RECORDED']);
+    const definiteCodes = new Set(['INVALID_ADDRESS', 'INVALID_AMOUNT', 'AMOUNT_TOO_LARGE', 'UNSUPPORTED', 'UNSUPPORTED_ASSET', 'INSUFFICIENT_FUNDS', 'CORRELATION_PAYLOAD_MISMATCH', 'INVALID_DESTINATION', 'TX_HASH_ALREADY_RECORDED', 'TX_NOT_AUTHORIZED', 'APPROVAL_REQUIRED', 'APPROVAL_INVALID', 'APPROVAL_EXPIRED', 'DAILY_LIMIT_EXCEEDED', 'AUTHORIZATION_REQUIRED', 'AUTHORIZATION_USED', 'AUTHORIZATION_EXPIRED', 'AUTHORIZATION_PAYLOAD_MISMATCH']);
     if (definiteCodes.has(code)) return true;
     if (e?.status === 400 && code !== 'BROADCAST_FAILED') return true;
     return /requires SIGNER_ENABLED|WALLET_MASTER_SECRET not configured|SIGNER_URL is not configured|Invalid destination|exceeds signer per-send|Insufficient funds|did not return a real on-chain tx hash|escrow release requires/i.test(msg);

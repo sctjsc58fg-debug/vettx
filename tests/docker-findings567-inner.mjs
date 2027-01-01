@@ -77,13 +77,13 @@ try {
   const selReg = await registerLogin('f567seller' + suf + '@example.com'); const sellerId = selReg.id; const sellerToken = selReg.token;
   let r = { text: buyReg.text + selReg.text };
   check('users registered', !!buyerToken && !!buyerId && !!sellerToken && !!sellerId, r.text);
-  r = await req('POST', '/api/auth/2fa/enroll', {}, buyerToken);
+  r = await req('POST', '/api/auth/2fa/enroll', { password: pw }, buyerToken);
   const secret = r.json?.data?.secret;
-  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)) }, buyerToken);
+  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)), password: pw }, buyerToken);
   check('buyer totp enrolled', r.status === 200, r.text);
-  r = await req('POST', '/api/auth/2fa/enroll', {}, sellerToken);
+  r = await req('POST', '/api/auth/2fa/enroll', { password: pw }, sellerToken);
   const sellerSecret = r.json?.data?.secret;
-  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(sellerSecret, Math.floor(Date.now() / 1000)) }, sellerToken);
+  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(sellerSecret, Math.floor(Date.now() / 1000)), password: pw }, sellerToken);
   check('seller totp enrolled', r.status === 200, r.text);
 
   // buyer's clean Tron address (top-up intent)

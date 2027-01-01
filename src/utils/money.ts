@@ -50,6 +50,38 @@ export function gasReserveFor(asset: string, envLike: Record<string, string | un
   const raw = envLike['GAS_RESERVE_' + asset] ?? envLike['GAS_RESERVE_DEFAULT'] ?? '0';
   try { const v = parseDecimalToBigInt(String(raw)); return v > 0n ? v : 0n; } catch { return 0n; }
 }
+
+/**
+ * Pool network fee: the EXPLICIT, disclosed per-note fee that funds the
+ * on-chain gas of the pool. Pool deposits, payouts and sweeps always move the
+ * exact fixed denomination D (never D - reserve): the fee is charged ON TOP
+ * at entry so the shared hot wallet holds D + fee per note and pays D + gas
+ * per payout without ever eating into pooled principal. Sweeps from a user's
+ * custodial address send D + fee to the pool (the user's address pays the
+ * sweep's own chain fee on top); direct deposits ask for D + fee + tag.
+ * Built-in defaults are realistic single-transfer fees, capped well below the
+ * tag window (smallest denomination / 10). Operators can override per asset
+ * with POOL_NETWORK_FEE_<ASSET> (or POOL_NETWORK_FEE_DEFAULT); a fee that
+ * leaves no room in the deposit tag window fails closed at intent creation.
+ */
+export const DEFAULT_POOL_NETWORK_FEES: Record<string, string> = {
+  BTC: '0.00001', // 1,000 sats (window for 0.001 BTC = 10,000 sats)
+  ETH: '0.0001',
+  BNB: '0.0001',
+  SOL: '0.0005',
+  TRX: '0.3',
+  XRP: '0.001',
+  XMR: '0.0001',
+};
+export function defaultPoolNetworkFee(asset: string): bigint {
+  const raw = DEFAULT_POOL_NETWORK_FEES[String(asset)] ?? '0';
+  try { const v = parseDecimalToBigInt(raw); return v > 0n ? v : 0n; } catch { return 0n; }
+}
+export function poolNetworkFeeFor(asset: string, envLike: Record<string, string | undefined>): bigint {
+  const raw = envLike['POOL_NETWORK_FEE_' + asset] ?? envLike['POOL_NETWORK_FEE_DEFAULT'];
+  if (raw === undefined || String(raw).trim() === '') return defaultPoolNetworkFee(asset);
+  try { const v = parseDecimalToBigInt(String(raw)); return v > 0n ? v : 0n; } catch { return 0n; }
+}
 export function canAffordWithGas(balance: bigint, amount: bigint, reserve: bigint): boolean {
   return balance >= amount + reserve;
 }

@@ -49,17 +49,19 @@ try {
   if (!r.json?.data?.accessToken) r = await req('POST', '/api/auth/login', { email, password: pw });
   const token = r.json?.data?.accessToken; const userId = r.json?.data?.user?.id;
   check('registered', !!token && !!userId, r.text);
-  r = await req('POST', '/api/auth/2fa/enroll', {}, token);
+  r = await req('POST', '/api/auth/2fa/enroll', { password: pw }, token);
   const secret = r.json?.data?.secret;
   check('totp enroll started', !!secret, r.text);
-  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)) }, token);
+  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)), password: pw }, token);
   check('totp enabled', r.status === 200, r.text);
 
-  note('=== fund 20 TRX balance (ledger fixture; stub-RPC top-up claim needs an order snapshot, pre-existing quirk) ===');
+  // Two 10 TRX pool entries each debit 10 + POOL_NETWORK_FEE_TRX (0.3) =
+  // 10.3, so fund 30 TRX (was 20 before the explicit on-top network fee).
+  note('=== fund 30 TRX balance (two 10 TRX notes @ 10.3 each incl. network fee) ===');
   r = await req('POST', '/api/escrow/wallet/top-up-intent', { network: 'TRON', asset: 'TRX' }, token);
   const userAddr = r.json?.data?.depositAddress;
-  await prisma.escrowLedgerEntry.create({ data: { userId, entryType: 'DEPOSIT_CREDIT', account: 'user:' + userId + ':available', counterAccount: 'deposit:fixture-' + suf, amount: '20', asset: 'TRX', network: 'TRON', txRef: 'fixture', idempotencyKey: 'poolwd-preload-' + suf } });
-  check('balance 20', (await balance(token)) === '20', await balance(token));
+  await prisma.escrowLedgerEntry.create({ data: { userId, entryType: 'DEPOSIT_CREDIT', account: 'user:' + userId + ':available', counterAccount: 'deposit:fixture-' + suf, amount: '30', asset: 'TRX', network: 'TRON', txRef: 'fixture', idempotencyKey: 'poolwd-preload-' + suf } });
+  check('balance 30', (await balance(token)) === '30', await balance(token));
 
   let stubN = 0;
   const stubHash = (label) => { stubN++; const base = String(stubN).padStart(4, '0') + (label || ''); return ((base + suf + 'c'.repeat(64)).slice(0, 64).replace(/[^0-9a-f]/g, (m) => (m.charCodeAt(0) % 16).toString(16))); };

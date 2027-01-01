@@ -45,10 +45,10 @@ function stubSuccess(suf) {
 }
 const ATTACKER_HEX = '41' + 'aa'.repeat(20);
 const balanceOf = async (t, network = 'TRON', asset = 'TRX') => (await req('GET', `/api/escrow/wallet/balance?network=${network}&asset=${asset}`, undefined, t)).json?.data?.balance;
-async function enroll(userId, token) {
-  let r = await req('POST', '/api/auth/2fa/enroll', {}, token);
+async function enroll(userId, token, password) {
+  let r = await req('POST', '/api/auth/2fa/enroll', { password }, token);
   const secret = r.json?.data?.secret;
-  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)) }, token);
+  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)), password }, token);
   if (r.status !== 200) throw new Error('totp enroll failed: ' + r.text);
   return secret;
 }
@@ -71,8 +71,8 @@ try {
   let r;
   await prisma.user.update({ where: { id: staffId }, data: { role: 'MODERATOR' } });
   check('users registered', !!buyerToken && !!sellerToken && !!staffToken, bReg.text + sReg.text + tReg.text);
-  const buyerSecret = await enroll(buyerId, buyerToken);
-  const sellerSecret = await enroll(sellerId, sellerToken);
+  const buyerSecret = await enroll(buyerId, buyerToken, pw);
+  const sellerSecret = await enroll(sellerId, sellerToken, pw);
   check('totp enrolled (buyer+seller)', !!buyerSecret && !!sellerSecret);
 
   // buyer clean Tron address + preregistered payout address (real API)

@@ -1,0 +1,51 @@
+# End-to-end harness for the sweep-claim / deposit-origin regression.
+# Adds stub Tron + Solana RPCs and points api/worker/signer at them.
+# No host ports: scenarios run inside the compose network.
+services:
+  tron-stub:
+    image: node:20-alpine
+    command: ["node", "/stub/stub.cjs"]
+    volumes:
+      - ./tests/docker-tron-stub.cjs:/stub/stub.cjs:ro
+      - tron_sweep_stubdata:/stubdata
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  solana-stub:
+    image: node:20-alpine
+    command: ["node", "/stub/stub.cjs"]
+    volumes:
+      - ./tests/docker-solana-stub.cjs:/stub/stub.cjs:ro
+      - sol_sweep_stubdata:/stubdata
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  api:
+    ports: !reset []
+    environment:
+      # .env.soltest points SIGNER_URL at the host; in compose it is a service.
+      SIGNER_URL: http://signer:8081
+      TRON_RPC_URL: http://tron-stub:8090
+      SOLANA_RPC_URL: http://solana-mainnet-unused.invalid:8899
+      SOLANA_DEVNET_RPC_URL: http://solana-stub:8899
+
+  worker:
+    environment:
+      SIGNER_URL: http://signer:8081
+      TRON_RPC_URL: http://tron-stub:8090
+      SOLANA_RPC_URL: http://solana-mainnet-unused.invalid:8899
+      SOLANA_DEVNET_RPC_URL: http://solana-stub:8899
+
+  signer:
+    environment:
+      TRON_RPC_URL: http://tron-stub:8090
+      SOLANA_RPC_URL: http://solana-mainnet-unused.invalid:8899
+      SOLANA_DEVNET_RPC_URL: http://solana-stub:8899
+
+volumes:
+  tron_sweep_stubdata:
+    name: p2p-sweepclaim-trondata
+  sol_sweep_stubdata:
+    name: p2p-sweepclaim-soldata

@@ -68,7 +68,7 @@ test('sibling-network credit cannot mint twice', () => {
 });
 
 test('claim owner lookup is bound to the claimed network', () => {
-  assert.match(escrow, /where: \{ userId, address: verified\.toAddress, network: a\.network \}/);
+  assert.match(escrow, /where: \{ userId, address: addressFilter\(a\.network, verified\.toAddress\), network: a\.network \}/);
 });
 
 test('watcher genesis-pins each Solana RPC before scanning it', () => {

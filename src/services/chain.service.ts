@@ -1,9 +1,14 @@
 
-import { createPublicClient, http, type Address, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem';
+import { createPublicClient, http, getAddress, type Address, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem';
 
 /** RPC outage/transport failure during verification. Callers (reorg sweep, claim paths) must fail closed/retry on this, NEVER treat it as tx-missing. Genuine missing/reverted txs use plain Error messages containing 'not found'/'reverted' without this marker. */
 export class RpcOutageError extends Error { readonly code = 'RPC_ERROR'; constructor(msg: string) { super('RPC_ERROR: ' + msg); this.name = 'RpcOutageError'; } }
 function isNotFoundErr(e: any): boolean { return e instanceof TransactionNotFoundError || e instanceof TransactionReceiptNotFoundError || String(e?.name ?? '') === 'TransactionNotFoundError' || String(e?.name ?? '') === 'TransactionReceiptNotFoundError'; }
+/** Canonical EIP-55 form of a raw RPC EVM address (RPCs return lowercase hex; DB rows are checksummed). EVM case carries no meaning, so lowercasing first never changes the address. */
+function canonicalEvmAddress(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(value)) return undefined;
+  return getAddress(value.toLowerCase() as Address);
+}
 import { sepolia, mainnet, bsc } from 'viem/chains';
 import { Network, AssetCode } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -307,7 +312,13 @@ export class ChainService {
     let latest: bigint; try { latest = await client.getBlockNumber(); } catch (e: any) { throw new RpcOutageError('getBlockNumber failed: ' + String(e?.message ?? e).slice(0, 200)); }
     const confirms = Number(latest - receipt.blockNumber + 1n);
     if (!tx.to || tx.value <= 0n) throw new Error('EVM transaction must be a successful native-coin transfer to an address');
-    return { txHash: canonicalTxHashFromChain(network, tx.hash, txHash), receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress: tx.to, asset: nativeAsset, fromAddress: tx.from };
+    // Return canonical checksummed addresses: downstream owner/address lookups
+    // compare against checksummed DepositAddress rows, while raw RPC hex is
+    // lowercase and would never match.
+    const toAddress = canonicalEvmAddress(tx.to);
+    if (!toAddress) throw new Error('EVM transaction has no valid recipient address');
+    const fromAddress = canonicalEvmAddress(tx.from);
+    return { txHash: canonicalTxHashFromChain(network, tx.hash, txHash), receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress, asset: nativeAsset, fromAddress };
   }
   private async verifySolana(network: Network, txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     // Dual-provider failover across Alchemy / QuickNode (rotated start).
@@ -423,10 +434,15 @@ export class ChainService {
     const rpc = rpcUrlFor(Network.XRP) ?? 'https://s.altnet.rippletest.net:51234';
     const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'tx', params: [{ transaction: txHash, binary: false }] });
     const tx = res?.result; if (!tx || tx.validated === false) throw new Error('XRP tx not found/unvalidated');
+    // The JSON-RPC `tx` method puts the tx outcome in `result.meta`;
+    // `metaData` is only the legacy name (older rippled/WebSocket shapes).
+    // Reading only metaData made every normal XRP deposit look like
+    // result=unknown and get refused. Read meta first, metaData as fallback.
+    const meta = tx.meta ?? tx.metaData ?? {};
     // A validated-ledger tx can still be a FAILED payment (tec*/ter*...):
     // it landed, but no coins moved. Only tesSUCCESS credits — everything
     // else is refused, exactly like EVM receipt.status.
-    const resultCode = String(tx.metaData?.TransactionResult ?? tx.TransactionResult ?? '');
+    const resultCode = String(meta.TransactionResult ?? tx.TransactionResult ?? '');
     if (resultCode !== 'tesSUCCESS') throw new Error('XRP tx did not succeed (result=' + (resultCode || 'unknown') + '); refusing to credit');
     const ledger = Number(tx.ledger_index ?? 0);
     let confirms = 0;
@@ -437,7 +453,8 @@ export class ChainService {
     // STRINGS of drops (IOU amounts are objects with .value): the old code
     // read .value off the string (undefined), fell through to the full
     // intended Amount, and credited tfPartialPayment shortfalls in full.
-    const delivered = tx.metaData?.DeliveredAmount ?? tx.DeliveredAmount;
+    // `meta` (JSON-RPC tx) first; `delivered_amount` is the API v2 spelling.
+    const delivered = meta.DeliveredAmount ?? meta.delivered_amount ?? tx.DeliveredAmount;
     if (delivered == null) throw new Error('XRP tx has no DeliveredAmount in metadata; refusing to credit intended Amount');
     const deliveredObj = typeof delivered === 'object' ? delivered : null;
     if (deliveredObj && (deliveredObj.currency !== undefined || deliveredObj.issuer !== undefined)) {

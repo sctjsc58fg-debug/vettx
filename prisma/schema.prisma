@@ -82,6 +82,13 @@ enum SignerBroadcastStatus {
   UNKNOWN
 }
 
+enum SignerAuthorizationStatus {
+  AUTHORIZED
+  CONSUMED
+  EXPIRED
+  REJECTED
+}
+
 enum LedgerEntryType {
   DEPOSIT_CREDIT
   ESCROW_LOCK
@@ -517,6 +524,23 @@ model EscrowLedgerEntry {
   @@index([account, asset, network])
 }
 
+// Running balance per ledger account, updated in the SAME transaction as
+// every EscrowLedgerEntry write (see src/utils/ledger.ts). Replaces summing
+// the whole ledger on each read, which grew unboundedly for pool accounts.
+// Keyed by the dimensions every balance read filters on: account + asset +
+// network (network is non-null; balance queries always filter by network).
+model LedgerBalance {
+  id        String   @id @default(cuid())
+  account   String
+  asset     AssetCode
+  network   Network
+  balance   Decimal  @db.Decimal(36, 18) @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([account, asset, network])
+  @@index([network, asset])
+}
+
 // OrderPaymentDetails model REMOVED: the platform never custodies bank/IBAN
 // or any fiat payment details. Fiat is exchanged off-platform between the
 // parties; on-platform escrow only locks crypto until the seller confirms
@@ -604,6 +628,11 @@ model BackgroundJob {
   id            String @id @default(cuid())
   type          String
   payload       Json
+  // Routing: 'submit' = broadcast/send work, 'confirm' = waiting on/verifying
+  // chain confirmation. Queues are per (lane, chain) so one slow chain's
+  // confirmations never block submits or other chains.
+  lane          String  @default("submit")
+  network       Network?
   status        JobStatus @default(PENDING)
   attempts      Int @default(0)
   maxAttempts   Int @default(5)
@@ -617,6 +646,7 @@ model BackgroundJob {
   updatedAt     DateTime @updatedAt
   @@index([status, nextAttemptAt])
   @@index([type, status])
+  @@index([lane, network, status, nextAttemptAt])
 }
 
 // Persisted watcher cursor: survives restarts/replicas so EVM scans resume
@@ -624,6 +654,17 @@ model BackgroundJob {
 model WatcherCursor {
   key       String   @id
   cursor    Decimal  @db.Decimal(36, 18)
+  updatedAt DateTime @updatedAt
+}
+
+// Scan-leader lease: one row per scan shard (`deposit-scan` or
+// `deposit-scan:<index>/<count>`). Only the holder with an unexpired lease
+// runs deposit scan ticks, so replicas never duplicate RPC work; a crashed
+// leader's lease expires and another replica takes over.
+model WatcherLeader {
+  id        String   @id
+  holder    String
+  expiresAt DateTime
   updatedAt DateTime @updatedAt
 }
 
@@ -838,6 +879,64 @@ model SignerBroadcast {
 
   @@index([status, expiresAt])
   @@unique([txHash])
+}
+
+// Signer-issued, single-use transaction authorization. The API must obtain one
+// from POST /v1/authorize-send (signer policy: DB-record binding, per-send cap,
+// approval signature above the auto-approve threshold, daily caps) and present
+// its id on POST /v1/sign-and-broadcast. The row is bound to the exact send
+// payload hash + correlationId, expires quickly, and can be consumed once.
+model SignerAuthorization {
+  id            String   @id @default(cuid())
+  correlationId String
+  payloadHash   String
+  fromUserId    String
+  network       Network
+  asset         AssetCode
+  amount        Decimal  @db.Decimal(36, 18)
+  toAddress     String
+  fromIndex     Int      @default(0)
+  approvalKeyId String?
+  status        SignerAuthorizationStatus @default(AUTHORIZED)
+  expiresAt     DateTime
+  consumedAt    DateTime?
+  createdAt     DateTime @default(now())
+
+  @@index([status, expiresAt])
+  @@index([correlationId])
+}
+
+// Signer-side daily spend ledger (UTC day), independent of API velocity limits.
+// scopes: "global:<ASSET>:<YYYY-MM-DD>" and "user:<ASSET>:<YYYY-MM-DD>:<userId>".
+// Reserved atomically when a broadcast is claimed; refunded only on a definite
+// pre-broadcast failure; kept for COMPLETED and UNKNOWN (fail closed).
+model SignerDailySpend {
+  id        String   @id @default(cuid())
+  scope     String   @unique
+  asset     AssetCode
+  day       String
+  userId    String?
+  spent     Decimal  @db.Decimal(36, 18) @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@index([asset, day])
+}
+
+// Per-account lockout state for credential endpoints (complements the per-IP
+// auth rate limit). scope = 'login' (keyed by canonical email) or 'totp'
+// (keyed by user id). Rows reset after the window or on a successful attempt.
+model AccountLockout {
+  id              String    @id @default(cuid())
+  scope           String
+  accountKey      String
+  failedCount     Int       @default(0)
+  windowStartedAt DateTime  @default(now())
+  lockedUntil     DateTime?
+  lastFailedAt    DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([scope, accountKey])
+  @@index([lockedUntil])
 }
 
 model AuditLog {

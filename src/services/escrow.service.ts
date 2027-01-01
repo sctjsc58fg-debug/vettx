@@ -1,4 +1,5 @@
 import { OrderStatus, Network, AssetCode, Prisma, Role, DepositStatus, LedgerEntryType } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import prisma from '../utils/prisma.js';
 import { env } from '../config/env.js';
 import { walletService } from './wallet.service.js';
@@ -10,15 +11,21 @@ import { decideConfirmingRedrive, classifyVerifyFailure, type ConfirmingVerifyOu
 import { decomposeAmount } from '../utils/denomBreakdown.js';
 import { screenAddress } from '../utils/screen.js';
 import { decryptTotpSecret, verifyTotpCode } from '../utils/totp.js';
-import { ledgerBalanceBigInt, lockWalletAccountTx } from '../utils/ledger.js';
-import { parseDecimalToBigInt, tieredFeeAmount, isBelow, bigintToDecimalString } from '../utils/money.js';
+import { ledgerBalanceBigInt, lockWalletAccountTx, applyLedgerBalanceDeltaTx, applyLedgerBalanceDeltasTx, ledgerSignedDeltaBigInt } from '../utils/ledger.js';
+import { parseDecimalToBigInt, tieredFeeAmount, isBelow, bigintToDecimalString, poolNetworkFeeFor } from '../utils/money.js';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
 import { creditPoolDepositTx } from './pool.service.js';
 import { isValidAddressForNetwork, normalizeEvmAddress } from '../utils/address.js';
 import { normalizeTxHash, solanaCreditRecordedOnSiblingNetwork } from '../utils/txHash.js';
+import { assertNotPlatformOriginatedTransfer } from '../utils/transferOrigin.js';
 import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '../utils/errors.js';
 import { auditLog } from '../utils/audit.js';
 import { STAFF_WITHDRAWAL_SELECT, STAFF_LIST_NESTED_CAP, serializeSettlementBatchForStaff, serializeWithdrawalForStaff, stripForbiddenStaffFields } from '../utils/staffSerializers.js';
+const EVM_ADDRESS_NETWORKS = new Set<Network>([Network.SEPOLIA, Network.ETHEREUM, Network.BSC]);
+/** EVM addresses are case-insensitive (RPC returns lowercase, rows are checksummed); base58 chains (SOL/TRON/XRP) stay exact. */
+function addressFilter(network: Network, address: string) {
+    return EVM_ADDRESS_NETWORKS.has(network) ? { equals: address, mode: 'insensitive' as const } : address;
+}
 type Actor = { id: string; role: Role };
 const isStaff = (a: Actor) => a.role === Role.ADMIN || a.role === Role.MODERATOR;
 function partyRole(order: any, actor: any) { if (order.buyerId === actor.id)
@@ -38,7 +45,11 @@ async function bump(tx: any, orderId: any, from: any, data: any) {
         throw new ConflictError('Order was modified concurrently or invalid transition - please retry');
 }
 async function ledger(tx: any, args: any) {
-    return tx.escrowLedgerEntry.create({ data: { orderId: args.orderId, userId: args.userId, entryType: args.type, account: args.account, counterAccount: args.counter, amount: new Prisma.Decimal(args.amount), asset: args.asset, network: args.network, txRef: args.txRef, idempotencyKey: args.idem, balanceAfter: args.balanceAfter ? new Prisma.Decimal(args.balanceAfter) : undefined, memo: args.memo } });
+    const entry = await tx.escrowLedgerEntry.create({ data: { orderId: args.orderId, userId: args.userId, entryType: args.type, account: args.account, counterAccount: args.counter, amount: new Prisma.Decimal(args.amount), asset: args.asset, network: args.network, txRef: args.txRef, idempotencyKey: args.idem, balanceAfter: args.balanceAfter ? new Prisma.Decimal(args.balanceAfter) : undefined, memo: args.memo } });
+    // Balance table is updated in the SAME transaction as the ledger row, so
+    // reads are O(1) and can never drift from the ledger (both commit or roll back).
+    await applyLedgerBalanceDeltaTx(tx, { account: args.account, asset: args.asset, network: args.network, signedDeltaBig: ledgerSignedDeltaBigInt(args.type, args.amount) });
+    return entry;
 }
 /**
  * Gross escrow amount for any release/refund: ONLY funds actually locked.
@@ -212,7 +223,7 @@ export class EscrowService {
         // address for a user, so an unfiltered {userId, address} match would let
         // a devnet-verified tx satisfy a mainnet claim (and vice versa) whenever
         // the RPC/genesis checks were bypassed or misconfigured.
-        const addrRow = await prisma.depositAddress.findFirst({ where: { userId, address: verified.toAddress, network: a.network } });
+        const addrRow = await prisma.depositAddress.findFirst({ where: { userId, address: addressFilter(a.network, verified.toAddress), network: a.network } });
         if (!addrRow) {
             // Pool deposits land on the SHARED pool hot wallet (owned by
             // POOL_OWNER_ID), so the per-user address lookup above can never match
@@ -223,7 +234,7 @@ export class EscrowService {
             // before minting anything, so another depositor's payment can never be
             // claimed this way.
             const { POOL_OWNER_ID } = await import('./pool.service.js');
-            const poolAddr = await prisma.depositAddress.findFirst({ where: { address: verified.toAddress, network: a.network, userId: POOL_OWNER_ID } });
+            const poolAddr = await prisma.depositAddress.findFirst({ where: { address: addressFilter(a.network, verified.toAddress), network: a.network, userId: POOL_OWNER_ID } });
             if (!poolAddr)
                 throw new ValidationError('Tx destination is not a deposit address of this user on ' + a.network);
             if (!a.intentId)
@@ -245,19 +256,41 @@ export class EscrowService {
         a = { ...a, txHash: verified.txHash, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress };
         const required = requiredConfirmations(a.network);
         return serializableCredit(async (tx) => {
+            // Internal sweeps/payouts/releases are platform-originated (from a
+            // platform address or broadcast by our signer) and were already
+            // accounted for — never a user deposit.
+            await assertNotPlatformOriginatedTransfer(tx, { network: a.network, txHash: a.txHash, verified });
             // Lock matching intent row when provided (reduces concurrent credit races)
             if (a.intentId) {
                 await tx.$executeRaw `SELECT id FROM "DepositIntent" WHERE id = ${a.intentId} FOR UPDATE`;
             }
-            const existing = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'deposit:' + a.network + ':' + a.txHash } });
+            // One uniqueness key per on-chain transfer across ALL credit paths
+            // (top-up, order, pool). Legacy pool-deposit: rows are also checked
+            // so pre-fix credits can never be credited a second time under the
+            // unified key.
+            const existing = await tx.escrowLedgerEntry.findFirst({
+                where: { idempotencyKey: { in: ['deposit:' + a.network + ':' + a.txHash, 'pool-deposit:' + a.network + ':' + a.txHash] } },
+                select: { id: true },
+            });
             if (existing)
                 return { duplicate: true };
             // Solana family: same signature must never credit on BOTH mainnet and devnet.
             if (await solanaCreditRecordedOnSiblingNetwork(tx, a.network, a.txHash))
                 return { duplicate: true };
-            let intent = a.intentId ? await tx.depositIntent.findFirst({ where: { id: a.intentId, userId: a.userId } }) : await tx.depositIntent.findFirst({ where: { userId: a.userId, network: a.network, asset: a.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] } }, orderBy: { createdAt: 'asc' } });
+            // Implicit (no intentId) lookup is restricted to PLAIN top-up
+            // intents: an ORDER-bound intent is escrow money and must only be
+            // credited through processVerifiedDeposit (lock + underpaid/late
+            // handling), and a POOL intent only through its tagged exact amount.
+            const intent = a.intentId
+                ? await tx.depositIntent.findFirst({ where: { id: a.intentId, userId: a.userId } })
+                : await tx.depositIntent.findFirst({ where: { userId: a.userId, network: a.network, asset: a.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, orderId: null, kind: { not: 'POOL' } }, orderBy: { createdAt: 'asc' } });
             if (!intent)
                 throw new ValidationError('No matching top-up intent');
+            // An ORDER-bound intent (explicitly passed or otherwise) can never be
+            // consumed as a top-up credit: that would mark it CREDITED as
+            // spendable available balance while the order never locked.
+            if (intent.orderId)
+                throw new ValidationError('Deposit intent belongs to an order; escrow deposits are locked through the order deposit path, not credited as a top-up');
             // Only an open intent can be credited. An explicit intentId that is
             // already CREDITED (or FAILED/EXPIRED/UNDERPAID/...) must never mint a
             // second credit — the duplicate-tx replay above already returned
@@ -309,12 +342,14 @@ export class EscrowService {
                 if (resolved) {
                     return creditPoolDepositTx(tx, { intentId: intent.id, userId: a.userId, txHash: a.txHash, network: a.network, asset: a.asset, receivedAmount: resolved.denomination, confirmations: a.confirmations });
                 }
-                const fallback = await tx.depositIntent.findFirst({ where: { userId: a.userId, network: a.network, asset: a.asset, kind: 'TOPUP', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] } }, orderBy: { createdAt: 'asc' } });
-                if (!fallback) {
-                    await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.FAILED, receivedAmount: new Prisma.Decimal(a.receivedAmount), txHash: a.txHash, confirmations: a.confirmations, failureReason: 'Pool deposit amount is not an exact fixed denomination; not credited to pool' } });
-                    return { rejected: true, reason: 'wrong pool denomination' };
-                }
-                intent = fallback;
+                // NO fallback to a TOPUP intent: the pool intent's tagged exact
+                // amount did not match this transfer, so the transfer is not this
+                // user's pool deposit. Re-targeting another open intent here let
+                // anyone claim another user's public sweep tx (destination = the
+                // shared pool address, amount != the attacker's tagged ask) as a
+                // top-up credit. Fail closed instead.
+                await tx.depositIntent.update({ where: { id: intent.id }, data: { status: DepositStatus.FAILED, receivedAmount: new Prisma.Decimal(a.receivedAmount), txHash: a.txHash, confirmations: a.confirmations, failureReason: 'Pool deposit amount does not match this intent\'s tagged exact amount; not credited (no fallback to top-up)' } });
+                return { rejected: true, reason: 'wrong pool denomination' };
             }
             const snapOrder = intent.orderId ? await tx.order.findUnique({ where: { id: intent.orderId }, select: { fiatPriceSnapshot: true } }) : null;
             // Top-up BALANCE credit is NOT an escrow release: no platform fee is
@@ -402,23 +437,39 @@ export class EscrowService {
         catch (err) {
             throw new ValidationError(err instanceof Error ? err.message : String(err));
         }
-        // Bound the fan-out: one DB note+ledger pair per part. A huge amount
-        // decomposes into astronomical part counts (memory/CPU DoS); the USD
-        // caps would reject it anyway, so reject here BEFORE expanding arrays.
-        if (breakdown.parts.length > 1000)
-            throw new ValidationError('Withdrawal amount decomposes into too many mixed parts (max 1000); withdraw in smaller tranches');
+        // Bound the fan-out: one note + two ledger rows per part, all inside a
+        // single serializable transaction. A large fan-out made that transaction
+        // time out and retry-storm; cap near 50 (WITHDRAWAL_MAX_MIXED_PARTS) and
+        // reject BEFORE expanding arrays.
+        const maxMixedParts = env.WITHDRAWAL_MAX_MIXED_PARTS;
+        if (breakdown.parts.length > maxMixedParts)
+            throw new ValidationError('Withdrawal amount decomposes into too many mixed parts (max ' + maxMixedParts + '); withdraw in smaller tranches');
         if (breakdown.remainder !== '0')
             throw new ValidationError('Mixed withdrawals must be an exact sum of fixed denominations (' + denoms.join(', ') + ' ' + input.asset + '); ' + breakdown.remainder + ' ' + input.asset + ' is below the smallest denomination and cannot be included. Withdraw ' + breakdown.total + ' minus the remainder, or top up so the amount is an exact denomination sum.');
+        // Explicit pool network fee charged ON TOP of every fixed-denomination
+        // part (disclosed at entry, same model as fundFromBalance / direct
+        // deposits): each part debits denom + fee from the user's balance and
+        // sweeps that full amount into the shared hot wallet, while the note
+        // still mints the full denomination and the payout sends the FULL
+        // denomination. Withdrawal.amount stays the requested sum of
+        // denominations; the fee is an additional entry cost.
+        const poolFee = poolNetworkFeeFor(input.asset, process.env);
+        const partsFee = poolFee * BigInt(breakdown.parts.length);
+        const totalDebit = amtBig + partsFee;
         // Serializable tx: duplicate check first (idempotent replays never burn a TOTP code),
         // then TOTP step-up verify (consume only after all checks pass), velocity caps,
         // balance re-check, debit ledger exactly once — all before any broadcast is attempted.
         return serializableRetry(async (tx) => {
-            const existingLedger = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdraw:' + input.idempotencyKey } });
-            if (existingLedger) {
-                const w = await tx.withdrawal.findFirst({ where: { idempotencyKey: input.idempotencyKey } });
-                if (!w || w.userId !== userId)
+            // Dedupe on the canonical Withdrawal.idempotencyKey (unique). Mixed
+            // withdrawals write per-part ledger keys ('pool-fund:mixed-withdrawal:<id>:<i>'),
+            // never a 'withdraw:<key>' entry, so a ledger lookup missed and the
+            // same-key replay fell through to the unique constraint (error instead
+            // of the original result — clients then retried with a fresh key).
+            const existing = await tx.withdrawal.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
+            if (existing) {
+                if (existing.userId !== userId)
                     throw new ValidationError('idempotencyKey already used by another account');
-                return { duplicate: true, withdrawal: w };
+                return { duplicate: true, withdrawal: existing };
             }
             const totp = await this.assertStepUpTx(tx, userId, input.totpCode, env.TOTP_STEP_UP_REQUIRED, 'Two-factor authentication (TOTP) is required before withdrawing funds');
             const acct = await tx.walletAccount.findUniqueOrThrow({ where: { userId } });
@@ -445,11 +496,11 @@ export class EscrowService {
             if (claimed.count === 0)
                 throw new ConflictError('Concurrent withdrawal - please retry');
             const _b = await ledgerBalanceBigInt(tx, { userId, asset: input.asset, network: input.network });
-            if (_b < amtBig)
-                throw new ValidationError('Insufficient balance (in-transaction recheck): have ' + bigintToDecimalString(_b) + ' need ' + amtStr);
+            if (_b < totalDebit)
+                throw new ValidationError('Insufficient balance (in-transaction recheck): have ' + bigintToDecimalString(_b) + ' need ' + bigintToDecimalString(totalDebit) + ' (' + amtStr + ' ' + input.asset + ' withdrawal + ' + bigintToDecimalString(partsFee) + ' ' + input.asset + ' network fee for ' + breakdown.parts.length + ' part' + (breakdown.parts.length === 1 ? '' : 's') + ')');
             await this.consumeStepUpTx(tx, userId, totp);
-            const { getPrivacySettings, privacyNotBefore } = await import('./pool.service.js');
-            const privW = await getPrivacySettings(userId, input.network, input.asset);
+            const { getPrivacySettingsWith, privacyNotBefore } = await import('./pool.service.js');
+            const privW = await getPrivacySettingsWith(tx, userId, input.network, input.asset);
             const usePrivacyW = input.privacyMode ?? privW.enabled;
             const w = await tx.withdrawal.create({ data: { userId, walletAccountId: acct.id, network: input.network, asset: input.asset, amount: new Prisma.Decimal(amtStr), toAddress: input.toAddress, idempotencyKey: input.idempotencyKey, mixed: true, privacyMode: usePrivacyW && !privW.exempt, privacyReleaseAt: usePrivacyW ? privacyNotBefore({ ...privW, enabled: true }) : null } });
             // Mint one SWEEPING pool note per denomination part and debit the user
@@ -457,28 +508,64 @@ export class EscrowService {
             // the matching pool account -- exactly the fundFromBalance money model,
             // so the notes are non-spendable until each on-chain user -> pool sweep
             // lands (advanceMixedWithdrawal). No direct send is ever queued.
-            const { mintPoolNoteTx } = await import('./pool.service.js');
-            const noteIds = [];
-            let firstEntryId = null;
-            for (let i = 0; i < breakdown.parts.length; i++) {
+            // Batched: ONE createMany for notes, ONE createMany for ledger rows
+            // (2 per part), and one aggregated balance delta per account -- instead
+            // of 3 round-trips per part inside the serializable transaction.
+            const { mintPoolNotesBatchTx } = await import('./pool.service.js');
+            const userAccount = 'user:' + userId + ':available';
+            const notes = await mintPoolNotesBatchTx(tx, breakdown.parts.map((denom: string, i: number) => ({ userId, network: input.network, asset: input.asset, denom, source: 'balance', fundKey: 'mixed-withdrawal:' + input.idempotencyKey + ':' + i, noteStatus: 'SWEEPING' })));
+            const noteIds = notes.map((n) => n.id);
+            const ledgerRows: any[] = [];
+            const poolCredits = new Map<string, bigint>();
+            for (let i = 0; i < notes.length; i++) {
                 const denom = breakdown.parts[i]!;
-                const note = await mintPoolNoteTx(tx, { userId, network: input.network, asset: input.asset, denom, source: 'balance', fundKey: 'mixed-withdrawal:' + input.idempotencyKey + ':' + i, noteStatus: 'SWEEPING' });
-                const debit = await ledger(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'pool-note:' + note.id, amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund:mixed-withdrawal:' + w.id + ':' + i, memo: 'mixed withdrawal: balance to pool note (sweeping until coins reach pool hot wallet)' });
-                if (!firstEntryId)
-                    firstEntryId = debit.id;
-                await ledger(tx, { userId, type: LedgerEntryType.DEPOSIT_CREDIT, account: poolAccountName(input.network, input.asset, denom), counter: 'user:' + userId + ':available', amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund-credit:mixed-withdrawal:' + w.id + ':' + i, memo: 'pool credit from user balance (pending on-chain sweep user->pool)' });
-                noteIds.push(note.id);
+                const noteId = notes[i]!.id;
+                const partDebit = bigintToDecimalString(parseDecimalToBigInt(denom) + poolFee);
+                const poolAcc = poolAccountName(input.network, input.asset, denom);
+                ledgerRows.push({
+                    id: randomUUID(), userId, entryType: LedgerEntryType.WITHDRAWAL, account: userAccount, counterAccount: 'pool-note:' + noteId,
+                    amount: new Prisma.Decimal(partDebit), asset: input.asset, network: input.network, txRef: noteId,
+                    idempotencyKey: 'pool-fund:mixed-withdrawal:' + w.id + ':' + i,
+                    memo: 'mixed withdrawal: balance to pool note (denomination + explicit network fee; sweeping until coins reach pool hot wallet)',
+                });
+                ledgerRows.push({
+                    id: randomUUID(), userId, entryType: LedgerEntryType.DEPOSIT_CREDIT, account: poolAcc, counterAccount: userAccount,
+                    amount: new Prisma.Decimal(denom), asset: input.asset, network: input.network, txRef: noteId,
+                    idempotencyKey: 'pool-fund-credit:mixed-withdrawal:' + w.id + ':' + i,
+                    memo: 'pool credit from user balance (pending on-chain sweep user->pool)',
+                });
+                poolCredits.set(poolAcc, (poolCredits.get(poolAcc) ?? 0n) + parseDecimalToBigInt(denom));
             }
+            await tx.escrowLedgerEntry.createMany({ data: ledgerRows });
+            await applyLedgerBalanceDeltasTx(tx, [
+                { account: userAccount, asset: input.asset, network: input.network, signedDeltaBig: -totalDebit },
+                ...Array.from(poolCredits.entries()).map(([account, credit]) => ({ account, asset: input.asset as string, network: input.network as string, signedDeltaBig: credit })),
+            ]);
+            const firstEntryId = ledgerRows[0]?.id ?? null;
             await tx.withdrawal.update({ where: { id: w.id }, data: { ledgerRef: firstEntryId, mixingPoolNoteIds: noteIds } });
             await auditLog(tx, { actorId: userId, action: 'WITHDRAWAL_REQUESTED', entityType: 'Withdrawal', entityId: w.id, userId, ledgerEntryId: firstEntryId ?? undefined, amount: amtStr, asset: input.asset, network: input.network, details: { idempotencyKey: input.idempotencyKey, mixed: true, parts: breakdown.parts } });
-            return { withdrawal: { ...w, mixed: true, mixingPoolNoteIds: noteIds } };
+            return { duplicate: false, withdrawal: { ...w, mixed: true, mixingPoolNoteIds: noteIds } };
+        }).catch(async (e: any) => {
+            // Concurrent same-key requests: the loser can hit the unique
+            // Withdrawal.idempotencyKey constraint (or fail closed before the
+            // in-tx check sees the winner). Return the winner's result instead
+            // of surfacing a 409 that invites a fresh-key double withdrawal.
+            if (e?.code === 'P2002') {
+                const existing = await prisma.withdrawal.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
+                if (existing) {
+                    if (existing.userId !== userId)
+                        throw new ValidationError('idempotencyKey already used by another account');
+                    return { duplicate: true, withdrawal: existing };
+                }
+            }
+            throw e;
         }).then(async (r) => {
             // Enqueue AFTER commit: a worker must never see an uncommitted row.
             // (serializableRetry result is the committed row; duplicate replays
             // also enqueue harmlessly -- advanceMixedWithdrawal is idempotent.)
             try {
                 const jm = await import('./job.service.js');
-                await jm.jobService.enqueue('ADVANCE_MIXED_WITHDRAWAL', { withdrawalId: r.withdrawal.id }, 'mixed-advance:' + r.withdrawal.id);
+                await jm.jobService.enqueue('ADVANCE_MIXED_WITHDRAWAL', { withdrawalId: r.withdrawal.id, network: r.withdrawal.network }, 'mixed-advance:' + r.withdrawal.id);
             }
             catch { }
             return r;
@@ -503,36 +590,57 @@ export class EscrowService {
         // fail closed here.
         {
             const { POOL_OWNER_ID } = await import('./pool.service.js');
-            const poolAddr = await prisma.depositAddress.findFirst({ where: { address: verified.toAddress, network: t.network, userId: POOL_OWNER_ID } });
+            const poolAddr = await prisma.depositAddress.findFirst({ where: { address: addressFilter(t.network, verified.toAddress), network: t.network, userId: POOL_OWNER_ID } });
             if (poolAddr) {
                 const { matchIncoming } = await import('../utils/tierMatch.js');
-                const openPool = await prisma.depositIntent.findMany({ where: { network: t.network, asset: t.asset, kind: 'POOL', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, orderBy: { createdAt: 'asc' }, take: 100 });
+                // Look the intent up by its UNIQUE tagged exact amount instead of
+                // loading the oldest 100 open intents. Opening pool intents is
+                // free: an attacker who created >100 open intents (or just 100
+                // older ones) pushed a later honest intent out of the fetched
+                // window, so its real deposit matched nothing and was refused
+                // ("Pool deposit does not match any open pool intent").
+                const now = new Date();
+                const openPool = await prisma.depositIntent.findMany({ where: { network: t.network, asset: t.asset, kind: 'POOL', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], expectedAmount: new Prisma.Decimal(verified.receivedAmount) }, orderBy: { createdAt: 'asc' } });
                 const matchedPool = matchIncoming(openPool, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: '' });
                 if (!matchedPool)
                     throw new ValidationError('Pool deposit does not match any open pool intent denomination');
                 return this.creditTopUp({ userId: matchedPool.userId, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: matchedPool.id });
             }
         }
-        const addrRow = await prisma.depositAddress.findFirst({ where: { address: verified.toAddress, network: t.network } });
+        const addrRow = await prisma.depositAddress.findFirst({ where: { address: addressFilter(t.network, verified.toAddress), network: t.network } });
         // Resolve owner by exact address first; fall back to any address row for this user/network (shared-address model).
-        const ownerRow = addrRow ?? await prisma.depositAddress.findFirst({ where: { address: verified.toAddress } });
+        const ownerRow = addrRow ?? await prisma.depositAddress.findFirst({ where: { address: addressFilter(t.network, verified.toAddress) } });
         const userId = ownerRow?.userId;
         if (!userId)
             throw new ValidationError('No deposit address owner for tx destination');
         const now = new Date();
-        const intents = await prisma.depositIntent.findMany({ where: { userId, network: t.network, asset: t.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], ...(ownerRow ? { depositAddressId: ownerRow.id } : {}) }, orderBy: { createdAt: 'asc' }, take: 100 });
+        const commonWhere = { userId, network: t.network, asset: t.asset, status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], ...(ownerRow ? { depositAddressId: ownerRow.id } : {}) };
+        // Order-bound intents are looked up by EXACT expected amount (server
+        // verified received amount, never the webhook hint) so the scanned
+        // escrow deposit is routed to processVerifiedDeposit -> escrow lock
+        // even though the watcher/job carries no orderId. Plain top-up intents
+        // are fetched separately (bounded window) as the any-amount fallback.
+        const [orderIntents, topupIntents] = await Promise.all([
+            prisma.depositIntent.findMany({ where: { ...commonWhere, orderId: { not: null }, kind: { not: 'POOL' }, expectedAmount: new Prisma.Decimal(verified.receivedAmount) }, orderBy: { createdAt: 'asc' }, take: 100 }),
+            prisma.depositIntent.findMany({ where: { ...commonWhere, orderId: null, kind: { not: 'POOL' } }, orderBy: { createdAt: 'asc' }, take: 100 }),
+        ]);
+        const intents = [...orderIntents, ...topupIntents];
         const { matchIncoming } = await import('../utils/tierMatch.js');
-        // No intendedOrderId: scanner deposits can never fund escrow by amount
-        // coincidence (1 ETH top-up vs waiting 1 ETH order). Order funding
-        // requires the explicit setupOrder intent + webhook orderId path.
-        const matched = matchIncoming(intents, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId });
-        // (Mixer/POOL deposits never reach here: they land on the shared pool
-        // address handled above. This per-user path is top-ups/orders only.)
         if (t.orderId) {
+            // Explicit order context: only the intent bound to THAT order. If it
+            // has no open bound intent the deposit is not guessed into escrow or
+            // a top-up (never fall through on amount coincidence).
             const om = matchIncoming(intents, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId, intendedOrderId: t.orderId });
             if (om?.orderId)
                 return this.processVerifiedDeposit({ orderId: om.orderId, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress });
+            return null;
         }
+        // No orderId hint: an ORDER-bound intent matching the received amount
+        // exactly wins over plain top-ups, so automatically scanned escrow
+        // deposits lock escrow. Otherwise the deposit credits the top-up intent.
+        const matched = matchIncoming(intents, { network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, toAddress: verified.toAddress, addressOwnerUserId: userId });
+        // (Mixer/POOL deposits never reach here: they land on the shared pool
+        // address handled above. This per-user path is top-ups/orders only.)
         if (matched?.orderId)
             return this.processVerifiedDeposit({ orderId: matched.orderId, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress });
         return this.creditTopUp({ userId, txHash: verified.txHash, network: t.network, asset: t.asset, receivedAmount: verified.receivedAmount, confirmations: verified.confirmations, toAddress: verified.toAddress, intentId: matched?.id });
@@ -961,6 +1069,7 @@ export class EscrowService {
         // Fee-on-transfer: credit RECEIVED amount only.
         let fee = tieredReleaseFee(args.receivedAmount, order.fiatPriceSnapshot);
         return serializableCredit(async (tx) => {
+            await assertNotPlatformOriginatedTransfer(tx, { network: args.network, txHash: args.txHash, verified });
             // intent dedupe: unique(network,txHash)
             const intent = await tx.depositIntent.findFirst({ where: { orderId: args.orderId, network: args.network } });
             if (!intent)
@@ -1394,6 +1503,12 @@ export class EscrowService {
         // RELEASE_TO_BUYER: same path as seller confirmFiatReceived (payout buyer).
         // REFUND_TO_SELLER: crypto stays on seller deposit address; unlock ledger only (no send).
         if (outcome === 'RELEASE_TO_BUYER') {
+            // A dispute opened before any deposit locked has nothing to release.
+            // Refuse clearly and point staff at REFUND_TO_SELLER (which closes the
+            // dispute and cancels the unfunded order).
+            const preLocked = order.lockedAmount?.toString();
+            if (!preLocked || parseDecimalToBigInt(preLocked) <= 0n)
+                throw new ValidationError('Cannot release to buyer: no crypto was ever locked for this order (the dispute was opened before funds were deposited). Resolve with outcome REFUND_TO_SELLER to close the dispute and cancel the unfunded order');
             if (!order.buyerPayoutAddress || !order.escrowNetwork || !order.escrowAsset) {
                 throw new ValidationError('Cannot release: missing buyer payout address or escrow terms');
             }
@@ -1446,26 +1561,53 @@ export class EscrowService {
         }
         if (outcome === 'REFUND_TO_SELLER') {
             // Funds remain at seller deposit address (custodial). Close ledger lock; no broadcast needed.
+            // A dispute opened BEFORE any deposit locked has nothing to refund:
+            // REFUND_TO_SELLER then closes the dispute and cancels the unfunded
+            // order with NO ledger entries and NO broadcast. Without this branch
+            // such a dispute was wedged forever: RELEASE_TO_BUYER needs locked
+            // funds, REFUND_TO_SELLER threw on unfunded orders, and cancelOrder
+            // refuses DISPUTED orders.
             return prisma.$transaction(async (tx) => {
                 // Staff TOTP step-up is MANDATORY for refunds too (was missing):
                 // required=true fails closed when staff has not enrolled TOTP.
                 const totpRefund = await this.assertStepUpTx(tx, actor.id, input.totpCode, true, 'Staff TOTP step-up is required for dispute refund (staff must have TOTP enrolled)');
+                // Fresh in-tx read: a deposit may have locked (or the order moved)
+                // between the pre-check above and this transaction.
+                const fresh = await tx.order.findUnique({ where: { id: order.id } });
+                if (!fresh || fresh.status !== OrderStatus.DISPUTED)
+                    throw new ValidationError('Order is not in DISPUTED status');
+                const freshLocked = fresh.lockedAmount?.toString();
+                const hasLockedFunds = !!freshLocked && parseDecimalToBigInt(freshLocked) > 0n;
+                if (!hasLockedFunds) {
+                    // Fail closed on inconsistent books: never cancel an order that
+                    // has an ESCROW_LOCK ledger entry even if lockedAmount is null —
+                    // funds may really be locked and must be refunded.
+                    const strayLock = await tx.escrowLedgerEntry.findFirst({ where: { orderId: fresh.id, entryType: LedgerEntryType.ESCROW_LOCK }, select: { id: true } });
+                    if (strayLock)
+                        throw new ValidationError('Cannot close dispute as unfunded: order ' + fresh.id + ' has an ESCROW_LOCK ledger entry but no lockedAmount; reconcile the escrow ledger before resolving');
+                    await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
+                    await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
+                    // Same cleanup as expiry: the payment window is over and no
+                    // funds ever locked. Observed-but-unconfirmed (CONFIRMING)
+                    // intents are left for the reconciler (nothing was credited).
+                    await tx.depositIntent.updateMany({ where: { orderId: fresh.id, status: DepositStatus.PENDING }, data: { status: DepositStatus.EXPIRED, failureReason: 'order cancelled: unfunded dispute closed by staff (' + input.status + ')' } });
+                    await this.consumeStepUpTx(tx, actor.id, totpRefund);
+                    await auditLog(tx, { actorId: actor.id, actorRole: actor.role, action: 'DISPUTE_CLOSED_UNFUNDED', entityType: 'Dispute', entityId: disputeId, userId: fresh.buyerId, orderId: fresh.id, details: { status: input.status, resolution: input.resolution, note: 'no funds were locked; order cancelled without ledger movement' } });
+                    await bump(tx, fresh.id, OrderStatus.DISPUTED, { status: OrderStatus.CANCELLED, lockedAmount: null, lockedTxHash: null });
+                    return tx.dispute.findUniqueOrThrow({ where: { id: disputeId } });
+                }
+                // Refund ONLY actually-locked funds with a matching lock entry.
+                const locked = await requireLockedEscrowAmount(tx, fresh, 'refund escrow funds to seller', true);
+                if (!fresh.escrowAsset || !fresh.escrowNetwork)
+                    throw new ValidationError('Cannot refund escrow funds: missing escrow network/asset on order ' + fresh.id);
                 await tx.dispute.update({ where: { id: disputeId }, data: { status: input.status, resolution: input.resolution, resolvedById: actor.id, resolvedAt: new Date() } });
                 await tx.escrowDiscussion.updateMany({ where: { orderId: d.orderId }, data: { breakGlassUntil: null } });
-                // Refund ONLY actually-locked funds with a matching lock entry; an
-                // unfunded (AWAITING_DEPOSIT) order throws here and the whole tx
-                // rolls back — dispute stays open, seller balance untouched.
-                const locked = await requireLockedEscrowAmount(tx, order, 'refund escrow funds to seller', true);
-                if (!order.escrowAsset || !order.escrowNetwork)
-                    throw new ValidationError('Cannot refund escrow funds: missing escrow network/asset on order ' + order.id);
-                if (locked && order.escrowAsset && order.escrowNetwork) {
-                    // ESCROW_REFUND is a credit-type entry (see ledger.ts): refunding the
-                    // seller must ADD back the locked amount. (Was REVERSAL, which
-                    // subtracts and drove the seller balance to -locked.)
-                    await ledger(tx, { orderId: order.id, userId: order.sellerId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + order.sellerId + ':available', counter: 'escrow:' + order.id, amount: locked, asset: order.escrowAsset, network: order.escrowNetwork, txRef: 'dispute_refund_' + order.id, idem: 'dispute-refund:' + order.id, memo: 'dispute resolution refund to seller (custodial unlock)' });
-                }
+                // ESCROW_REFUND is a credit-type entry (see ledger.ts): refunding the
+                // seller must ADD back the locked amount. (Was REVERSAL, which
+                // subtracts and drove the seller balance to -locked.)
+                await ledger(tx, { orderId: fresh.id, userId: fresh.sellerId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + fresh.sellerId + ':available', counter: 'escrow:' + fresh.id, amount: locked, asset: fresh.escrowAsset, network: fresh.escrowNetwork, txRef: 'dispute_refund_' + fresh.id, idem: 'dispute-refund:' + fresh.id, memo: 'dispute resolution refund to seller (custodial unlock)' });
                 await this.consumeStepUpTx(tx, actor.id, totpRefund);
-                await bump(tx, order.id, OrderStatus.DISPUTED, { status: OrderStatus.CANCELLED });
+                await bump(tx, fresh.id, OrderStatus.DISPUTED, { status: OrderStatus.CANCELLED });
                 return tx.dispute.findUniqueOrThrow({ where: { id: disputeId } });
             });
         }
@@ -1775,8 +1917,21 @@ export class EscrowService {
         return out;
     }
     async reconcileStuck() {
-        const results = { autoReleased: 0, stuckWithdrawals: 0, failedMarked: 0, staleIntents: 0, strandedReleases: 0, confirmingCredited: 0, confirmingKept: 0 };
+        const results = { autoReleased: 0, stuckWithdrawals: 0, failedMarked: 0, staleIntents: 0, expiredIntents: 0, strandedReleases: 0, confirmingCredited: 0, confirmingKept: 0 };
         const stuckCutoff = new Date(Date.now() - env.RECONCILE_STUCK_MINUTES * 60 * 1000);
+        // 0) Expire deposit intents whose payment window has passed. Nothing used
+        // to move deposit intents to EXPIRED on time: POOL intents in particular
+        // stayed PENDING forever, so their tagged amount kept holding a tag slot
+        // and they accumulated without bound (the pool matcher then only ever
+        // saw the oldest 100). Only PENDING rows are expired here: once a tx
+        // was detected the intent is CONFIRMING/CREDITED and handled by the
+        // confirming sweep (and late order deposits still credit via
+        // processVerifiedDeposit, which keys on orderId, not intent status).
+        const expiredIntents = await prisma.depositIntent.updateMany({
+            where: { status: DepositStatus.PENDING, expiresAt: { lt: new Date() } },
+            data: { status: DepositStatus.EXPIRED, failureReason: 'deposit window expired without a detected payment' },
+        });
+        results.expiredIntents = expiredIntents.count;
         // 1) Auto-release disabled by policy: no timed release sweep. FIAT_SENT
         // orders (including legacy rows with an armed autoReleaseAt) wait for
         // the seller's fiat-receipt confirmation or a dispute resolution.

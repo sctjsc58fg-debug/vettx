@@ -9,6 +9,7 @@ import { isActivelyBanned } from '../middleware/auth.js';
 import { ConflictError, UnauthorizedError, ValidationError, ForbiddenError, NotFoundError } from '../utils/errors.js';
 import { env } from '../config/env.js';
 import type { RegisterInput, LoginInput, ResetPasswordInput, VerifyTotpInput } from '../validators/auth.js';
+import { accountLockout } from './accountLockout.service.js';
 
 /** Public (safe) user projection used by auth responses. */
 const publicUserSelect = {
@@ -102,6 +103,11 @@ export class AuthService {
     return { message: 'If the account needs verification, a new link has been sent' };
   }
   async login(input: LoginInput) {
+    // Per-account lockout keyed by canonical email. Nonexistent emails are
+    // counted the same way so a locked response is never an enumeration oracle.
+    const lockoutKey = input.email.trim().toLowerCase();
+    await accountLockout.assertNotLocked('login', lockoutKey);
+
     const user = await prisma.user.findFirst({
       where: { email: input.email, deletedAt: null },
     });
@@ -111,8 +117,13 @@ export class AuthService {
     const hashToCheck = user?.passwordHash ?? (await getDummyPasswordHash());
     const passwordOk = await verifyPassword(hashToCheck, input.password).catch(() => false);
     if (!user || !passwordOk) {
+      const state = await accountLockout.recordFailure('login', lockoutKey);
+      if (state.lockedUntil) throw accountLockout.lockedError('login', state.lockedUntil);
       throw new UnauthorizedError('Invalid email or password');
     }
+    // Correct password clears accumulated failures (only after verify, so a
+    // locked account stays locked until the lock expires).
+    await accountLockout.clear('login', lockoutKey);
     if (isActivelyBanned(user)) {
       throw new UnauthorizedError('Account is banned');
     }
@@ -272,9 +283,14 @@ export class AuthService {
     await this.assertPassword(user, password);
     if (user.totpEnabledAt) throw new ConflictError('Authenticator app already enabled');
     if (!user.totpSecretEnc) throw new ValidationError('Start enrollment first (POST /2fa/enroll)');
+    await accountLockout.assertNotLocked('totp', userId);
     const secret = decryptTotpSecret(user.totpSecretEnc);
     const check = verifyTotpCode(secret, code, user.totpLastStep);
-    if (!check.matched || check.step === null) throw new ValidationError('Invalid authenticator code');
+    if (!check.matched || check.step === null) {
+      const state = await accountLockout.recordFailure('totp', userId);
+      if (state.lockedUntil) throw accountLockout.lockedError('totp', state.lockedUntil);
+      throw new ValidationError('Invalid authenticator code');
+    }
 
     const { raw, normalizedHashInput } = generateRecoveryCodes(10);
     await prisma.$transaction(async (tx) => {
@@ -291,8 +307,17 @@ export class AuthService {
       // naturally; it must log in again with password + TOTP).
       await tx.refreshToken.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
     });
+    await accountLockout.clear('totp', userId);
     // Raw recovery codes are returned exactly once, here.
     return { enabled: true, recoveryCodes: raw };
+  }
+
+  /** Record a failed TOTP/recovery attempt under the per-account lockout and
+   *  always throw (lockout error once the threshold is reached, else 401). */
+  private async rejectTotpFailure(userId: string, message = 'Invalid authenticator code'): Promise<never> {
+    const state = await accountLockout.recordFailure('totp', userId);
+    if (state.lockedUntil) throw accountLockout.lockedError('totp', state.lockedUntil);
+    throw new UnauthorizedError(message);
   }
 
   /** Exchange challenge token + TOTP (or recovery) code for a real session. */
@@ -313,6 +338,9 @@ export class AuthService {
     if (env.EMAIL_VERIFICATION_REQUIRED && !user.emailVerifiedAt) {
       throw new ForbiddenError('Email not verified');
     }
+    // Per-account TOTP lockout: rejected before any code is checked, even if
+    // the code is valid, until the lock expires.
+    await accountLockout.assertNotLocked('totp', user.id);
 
     const code = input.code.trim();
     // Recovery code path (contains '-' or is longer than a TOTP code).
@@ -321,23 +349,27 @@ export class AuthService {
       const record = await prisma.totpRecoveryCode.findFirst({
         where: { codeHash: hashed, userId: user.id, usedAt: null },
       });
-      if (!record) throw new UnauthorizedError('Invalid authenticator code');
+      if (!record) return this.rejectTotpFailure(user.id);
       const consumed = await prisma.totpRecoveryCode.updateMany({
         where: { id: record.id, usedAt: null },
         data: { usedAt: new Date() },
       });
-      if (consumed.count === 0) throw new UnauthorizedError('Invalid authenticator code');
+      if (consumed.count === 0) return this.rejectTotpFailure(user.id);
+      await accountLockout.clear('totp', user.id);
       return this.issueTokens(user.id, user.email, user.role);
     }
 
     const secret = decryptTotpSecret(user.totpSecretEnc);
     const check = verifyTotpCode(secret, code, user.totpLastStep);
-    if (!check.matched || check.step === null) throw new UnauthorizedError('Invalid authenticator code');
+    if (!check.matched || check.step === null) return this.rejectTotpFailure(user.id);
     const updated = await prisma.user.updateMany({
       where: { id: user.id, totpLastStep: user.totpLastStep },
       data: { totpLastStep: check.step },
     });
+    // A replay of an already-burned code is rejected without counting it as a
+    // brute-force attempt (double-submit must not lock the legitimate user).
     if (updated.count === 0) throw new UnauthorizedError('Code already used — request a new code');
+    await accountLockout.clear('totp', user.id);
     return this.issueTokens(user.id, user.email, user.role);
   }
 
@@ -348,9 +380,10 @@ export class AuthService {
     const passwordOk = await verifyPassword(user.passwordHash, password).catch(() => false);
     if (!passwordOk) throw new UnauthorizedError('Invalid password');
     if (!user.totpEnabledAt || !user.totpSecretEnc) throw new ValidationError('Authenticator app is not enabled');
+    await accountLockout.assertNotLocked('totp', userId);
 
     const consumed = await this.consumeTotpOrRecoveryCode(user, code);
-    if (!consumed) throw new UnauthorizedError('Invalid authenticator code');
+    if (!consumed) return this.rejectTotpFailure(userId);
 
     await prisma.$transaction(async (tx) => {
       await tx.user.update({
@@ -363,6 +396,7 @@ export class AuthService {
         data: { revokedAt: new Date() },
       });
     });
+    await accountLockout.clear('totp', userId);
     return { enabled: false };
   }
 
@@ -373,7 +407,9 @@ export class AuthService {
     const passwordOk = await verifyPassword(user.passwordHash, password).catch(() => false);
     if (!passwordOk) throw new UnauthorizedError('Invalid password');
     if (!user.totpEnabledAt || !user.totpSecretEnc) throw new ValidationError('Authenticator app is not enabled');
-    if (!(await this.consumeTotpOrRecoveryCode(user, code))) throw new UnauthorizedError('Invalid authenticator code');
+    await accountLockout.assertNotLocked('totp', userId);
+    if (!(await this.consumeTotpOrRecoveryCode(user, code))) return this.rejectTotpFailure(userId);
+    await accountLockout.clear('totp', userId);
 
     const { raw, normalizedHashInput } = generateRecoveryCodes(10);
     await prisma.$transaction(async (tx) => {
@@ -428,6 +464,7 @@ export class AuthService {
       prisma.refreshToken.deleteMany({ where: { OR: [{ expiresAt: { lt: now } }, { revokedAt: { not: null } }] } }),
       prisma.passwordResetToken.deleteMany({ where: { OR: [{ expiresAt: { lt: now } }, { usedAt: { not: null } }] } }),
     ]);
+    await accountLockout.pruneStale(now).catch(() => undefined);
     return { refreshDeleted: refreshDeleted.count, resetDeleted: resetDeleted.count };
   }
 

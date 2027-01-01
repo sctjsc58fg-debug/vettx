@@ -39,9 +39,10 @@ COPY --from=builder /app/src/utils/poolMath.mjs ./dist/utils/poolMath.mjs
 COPY --from=builder /app/src/utils/xrpWallet.mjs ./dist/utils/xrpWallet.mjs
 COPY prisma ./prisma
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY scripts/signer-cert-init.sh /usr/local/bin/signer-cert-init.sh
 COPY scripts/*.mjs ./scripts/
 COPY scripts/schema-extra.sql ./scripts/schema-extra.sql
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh /app/scripts/seed-admin.mjs \
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/signer-cert-init.sh /app/scripts/seed-admin.mjs \
  && chown -R marketplace:nodejs /app
 
 USER marketplace

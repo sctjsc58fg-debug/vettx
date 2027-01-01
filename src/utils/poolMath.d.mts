@@ -21,5 +21,9 @@ export function debitExact(balance: bigint, denomination: string): bigint | null
 export function platformFeeTierBps(fiatValue: string): number;
 export function tieredFeeAmount(grossCryptoAmount: string, fiatValue: string | null | undefined): string;
 export function gasReserveFor(asset: string, envLike: Record<string, string | undefined>): bigint;
+export const DEFAULT_POOL_NETWORK_FEES: Record<string, string>;
+export function defaultPoolNetworkFee(asset: string): bigint;
+export function poolNetworkFeeFor(asset: string, envLike: Record<string, string | undefined>): bigint;
+export function poolUsableTagSlots(denominations: readonly string[] | undefined, asset: string, fee?: bigint | string): bigint;
 export function canAffordWithGas(balance: bigint, amount: bigint, reserve: bigint): boolean;
 export function spendableAfterGas(balance: bigint, reserve: bigint): bigint;

@@ -64,6 +64,13 @@ const envSchema = z
     RATE_LIMIT_TIME_WINDOW: z.string().default('1 minute'),
     RATE_LIMIT_AUTH_MAX: z.coerce.number().int().min(1).default(10),
     RATE_LIMIT_AUTH_WINDOW: z.string().default('1 minute'),
+    // Per-account lockout (complements the per-IP auth rate limit): after
+    // ACCOUNT_LOCKOUT_MAX_ATTEMPTS failures inside ACCOUNT_LOCKOUT_WINDOW the
+    // account is locked for ACCOUNT_LOCKOUT_DURATION. Separate counters for
+    // password login and TOTP verification.
+    ACCOUNT_LOCKOUT_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(5),
+    ACCOUNT_LOCKOUT_WINDOW: duration.default('15m'),
+    ACCOUNT_LOCKOUT_DURATION: duration.default('15m'),
     BODY_LIMIT: z.coerce.number().int().min(1024).max(1048576).default(65536),
     SMTP_HOST: z.string().optional(),
     SMTP_PORT: z.coerce.number().int().min(1).max(65535).optional(),
@@ -94,6 +101,17 @@ const envSchema = z
     DEPOSIT_HOT_WINDOW_SEC: z.coerce.number().int().min(60).max(86400).default(1800),
     DEPOSIT_FULL_SWEEP_INTERVAL_SEC: z.coerce.number().int().min(60).max(86400).default(600),
     DEPOSIT_SCAN_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
+    // Address sharding: run N scanner replicas, each configured with a distinct
+    // index (0..N-1). Each shard watches only the addresses whose stable hash
+    // falls into its shard (union = all addresses, no gaps/overlap) and keeps
+    // its own scan cursor, so shards never advance past each other's blocks.
+    DEPOSIT_SCAN_SHARD_COUNT: z.coerce.number().int().min(1).max(1000).default(1),
+    DEPOSIT_SCAN_SHARD_INDEX: z.coerce.number().int().min(0).max(999).default(0),
+    // Single scan leader per shard via a DB lease: only one API/worker replica
+    // runs scan ticks at a time (fail-closed if the lease check errors).
+    WATCHER_LEADER_ELECTION: z.string().optional().transform((v) => v !== 'false'),
+    WATCHER_LEADER_TTL_SEC: z.coerce.number().int().min(30).max(3600).default(300),
+    WATCHER_INSTANCE_ID: z.string().optional(), // defaults to hostname:pid:random
     DEPOSIT_EVM_BLOCK_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(4),
     DEPOSIT_SCAN_MAX_BLOCKS_PER_TICK: z.coerce.number().int().min(10).max(2000).default(200),
     // --- Event-driven detection (webhook-primary; polling is the fallback) ---
@@ -158,6 +176,22 @@ const envSchema = z
     SIGNER_URL: z.string().refine((v)=>!v||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid SIGNER_URL'}).optional(),
     SIGNER_SHARED_SECRET: z.string().min(32).optional(),
     SIGNER_PORT: z.coerce.number().int().min(1).max(65535).optional(),
+    // --- mTLS between API/worker and signer (see docker-compose cert-init) ---
+    // SIGNER_TLS_ENABLED=true: API/worker connect to https:// SIGNER_URL with
+    // a client certificate; the signer requires a client cert signed by the
+    // shared CA. Disable only for local plaintext development.
+    SIGNER_TLS_ENABLED: z.string().optional().transform((v) => v === 'true'),
+    // Signer SERVER side (only set on the signer service).
+    SIGNER_TLS_CERT_FILE: z.string().optional(),
+    SIGNER_TLS_KEY_FILE: z.string().optional(),
+    SIGNER_TLS_CLIENT_CERT_REQUIRED: z.string().optional().transform((v) => v !== 'false'),
+    // API/worker CLIENT side.
+    SIGNER_TLS_CLIENT_CERT_FILE: z.string().optional(),
+    SIGNER_TLS_CLIENT_KEY_FILE: z.string().optional(),
+    // CA bundle verifying the signer cert (also the CA that signed the client cert on the signer side).
+    SIGNER_TLS_CA_FILE: z.string().optional(),
+    // Optional SNI/verification name override (e.g. signer when connecting by IP).
+    SIGNER_TLS_SERVER_NAME: z.string().optional(),
     // Hard signer-side ceiling per broadcast (decimal string, same units as asset).
     // A caller with the shared token still cannot drain more than this per send.
     SIGNER_MAX_SEND_AMOUNT: z.string().regex(/^\d+(\.\d{1,18})?$/, { message: 'SIGNER_MAX_SEND_AMOUNT must be a positive decimal string' }).default('100000'),
@@ -233,6 +267,10 @@ const envSchema = z
     // converting with ASSET_USD_PRICES_JSON; unpriced assets fail closed.
     WITHDRAWAL_TX_LIMIT_USD: z.string().default('10000'), // max USD value per withdrawal
     WITHDRAWAL_DAILY_LIMIT_USD: z.string().default('50000'), // max USD value per rolling 24h
+    // Max fixed-denomination parts a single mixed withdrawal may decompose
+    // into. Each part is a pool note + ledger rows created in one serializable
+    // transaction; a huge fan-out caused timeouts and retry storms.
+    WITHDRAWAL_MAX_MIXED_PARTS: z.coerce.number().int().min(1).max(1000).default(50),
     ASSET_USD_PRICES_JSON: z.string().optional(), // e.g. {"BTC":100000,"ETH":3000,"USDT":1,"XMR":160,"SOL":150,"BNB":600,"USDT":1,"USDC":1}
     // Owner privacy-delay bounds used when a user has no narrower persisted
     // range; per-user values live on User.privacyMin/MaxDelaySec.
@@ -251,7 +289,18 @@ const envSchema = z
     RATE_LIMIT_MONEY_MAX: z.coerce.number().int().min(1).default(15), // tighter than RATE_LIMIT_MAX
     RATE_LIMIT_MONEY_WINDOW: z.string().default('1 minute'),
     RECONCILE_INTERVAL_SEC: z.coerce.number().int().min(10).max(3600).default(300), // 5-15 min recommended
-    GAS_RESERVE_DEFAULT: z.string().regex(/^\d+(\.\d{1,18})?$/).default('0'), // native units kept back for chain gas (see utils/money.ts gasReserveFor)
+    GAS_RESERVE_DEFAULT: z.string().regex(/^\d+(\.\d{1,18})?$/).default('0'), // native units kept back for chain gas in escrow releases (see utils/money.ts gasReserveFor)
+    // Explicit per-note pool network fee charged on top of the fixed
+    // denomination (see utils/money.ts poolNetworkFeeFor); optional, built-in
+    // realistic defaults apply when unset.
+    POOL_NETWORK_FEE_DEFAULT: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_BTC: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_ETH: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_BNB: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_SOL: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_TRX: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_XRP: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
+    POOL_NETWORK_FEE_XMR: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
     DEPOSIT_CONFIRMING_TIMEOUT_MINUTES: z.coerce.number().int().min(60).max(10080).default(1440), // CONFIRMING -> FAILED floor; per-network timeouts in config/networks.ts always win when longer
     RECONCILE_STUCK_MINUTES: z.coerce.number().int().min(60).max(10080).default(1440), // was 5: longer than any chain confirmation window (see networks.ts per-network timeouts)
     AUTO_RELEASE_INTERVAL_SEC: z.coerce.number().int().min(5).max(600).default(30),
@@ -261,6 +310,11 @@ const envSchema = z
     DISCUSSION_TTL_SEC: z.coerce.number().int().min(0).max(31536000).default(604800), // 7 days; 0 = no expiry
     PROCESS_ROLE: z.enum(['api', 'worker', 'all']).default('all'),
     JOB_QUEUE: z.enum(['db', 'bullmq']).optional(), // default: bullmq when REDIS_URL set, else db polling
+    // A BackgroundJob claimed PROCESSING whose worker crashed or stalled is
+    // reclaimed after this lease: FAILED + retried (or DEAD once attempts are
+    // exhausted). Without it the row stays PROCESSING forever and its dedupe
+    // key blocks every later enqueue of the same work (stalled deposits/payouts).
+    JOB_PROCESSING_LEASE_MINUTES: z.coerce.number().int().min(1).max(1440).default(10),
     WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(5),
     // --- Fee caps (signer enforces; 0 = disabled) ---
     EVM_MAX_FEE_GWEI: z.coerce.number().min(0).max(100000).default(0),
@@ -299,6 +353,16 @@ const envSchema = z
         }
         if (!data.SIGNER_SHARED_SECRET || data.SIGNER_SHARED_SECRET.length < 32) {
           ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SIGNER_SHARED_SECRET'], message: 'SIGNER_SHARED_SECRET (>=32) required when SIGNER_ENABLED=true' });
+        }
+        if (data.SIGNER_TLS_ENABLED) {
+          if (!data.SIGNER_URL || !/^https:\/\//i.test(data.SIGNER_URL)) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SIGNER_URL'], message: 'SIGNER_URL must use https:// when SIGNER_TLS_ENABLED=true' });
+          }
+          // The signer process itself sets SIGNER_TLS_CERT_FILE (server side);
+          // API/worker are clients and need a client cert + key + CA bundle.
+          if (!data.SIGNER_TLS_CERT_FILE && (!data.SIGNER_TLS_CLIENT_CERT_FILE || !data.SIGNER_TLS_CLIENT_KEY_FILE || !data.SIGNER_TLS_CA_FILE)) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['SIGNER_TLS_CLIENT_CERT_FILE'], message: 'SIGNER_TLS_ENABLED=true requires SIGNER_TLS_CLIENT_CERT_FILE, SIGNER_TLS_CLIENT_KEY_FILE and SIGNER_TLS_CA_FILE' });
+          }
         }
         // Keys live in the signer process; API master secret optional when remote derive is used.
       }

@@ -1,7 +1,7 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { AuthService } from '../services/auth.service.js';
 import prisma from '../utils/prisma.js';
-import type { RegisterInput, LoginInput, RefreshInput, ForgotPasswordInput, ResetPasswordInput, VerifyEmailInput, ResendVerificationInput, VerifyTotpInput, ConfirmTotpInput, DisableTotpInput } from '../validators/auth.js';
+import type { RegisterInput, LoginInput, RefreshInput, ForgotPasswordInput, ResetPasswordInput, VerifyEmailInput, ResendVerificationInput, VerifyTotpInput, ConfirmTotpInput, EnrollTotpInput, DisableTotpInput } from '../validators/auth.js';
 
 export class AuthController {
   constructor(private authService: AuthService) {}
@@ -51,13 +51,13 @@ export class AuthController {
     return reply.send({ success: true, data: result });
   };
 
-  enrollTotp = async (request: FastifyRequest, reply: FastifyReply) => {
-    const result = await this.authService.startTotpEnrollment(request.user!.id);
+  enrollTotp = async (request: FastifyRequest<{ Body: EnrollTotpInput }>, reply: FastifyReply) => {
+    const result = await this.authService.startTotpEnrollment(request.user!.id, request.body.password);
     return reply.send({ success: true, data: result });
   };
 
   confirmTotp = async (request: FastifyRequest<{ Body: ConfirmTotpInput }>, reply: FastifyReply) => {
-    const result = await this.authService.confirmTotpEnrollment(request.user!.id, request.body.code);
+    const result = await this.authService.confirmTotpEnrollment(request.user!.id, request.body.code, request.body.password);
     return reply.send({ success: true, data: result });
   };
 

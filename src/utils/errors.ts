@@ -46,3 +46,10 @@ export class TooManyRequestsError extends AppError {
     super(429, message, 'RATE_LIMIT');
   }
 }
+
+/** Per-account lockout after repeated failed credential/TOTP attempts. */
+export class AccountLockedError extends AppError {
+  constructor(message = 'Account temporarily locked', public retryAfterSeconds = 60) {
+    super(429, message, 'ACCOUNT_LOCKED', { retryAfterSeconds });
+  }
+}

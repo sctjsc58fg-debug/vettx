@@ -17,6 +17,7 @@ async function main(): Promise<void> {
     app.log.info({ signal }, 'Shutting down gracefully...');
     try {
       await app.close();
+      await depositWatcher.releaseLeadership().catch(() => undefined);
       await closeBullQueues().catch(() => undefined);
       await closeRedis().catch(() => undefined);
       await prisma.$disconnect();

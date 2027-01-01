@@ -22,7 +22,7 @@ import { p2wpkhAddress, type DerivedKeys } from '../utils/address.js';
  * chain.service (it pulls the API env), so the conversion lives here:
  * hex -> base58check via double-sha256 checksum over the 21-byte payload.
  */
-function normalizeTronAddressLocal(addr: string): string {
+export function normalizeTronAddressLocal(addr: string): string {
   const a = String(addr ?? '').trim();
   if (!a) return a;
   if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return a;
@@ -283,6 +283,21 @@ async function evmNativeSendVia(rpc: string, args: {
     }
   }
   void estimated;
+  // viem's walletClient.signTransaction signs locally and does NOT fetch a
+  // nonce (only chainId). Without an explicit nonce every send from an address
+  // is signed with nonce 0, so anything after its first tx is rejected as a
+  // nonce-too-low/replacement and never lands. Read the PENDING nonce so
+  // back-to-back sends from the hot wallet queue instead of colliding.
+  // This is a pre-sign read: on failure nothing is signed/submitted, so
+  // BROADCAST_FAILED lets evmNativeSend fail over to the other provider.
+  let nonce: number;
+  try {
+    nonce = await pub.getTransactionCount({ address: account.address, blockTag: 'pending' });
+  } catch (e: any) {
+    const msg = String(e?.message || e);
+    throw Object.assign(new Error('EVM nonce lookup failed: ' + msg), { code: 'BROADCAST_FAILED' });
+  }
+  txParams.nonce = nonce;
   // Sign first, persist the exact hash, THEN broadcast: a crash/timeout after
   // submit can then be proven by THIS hash only, never by a look-alike tx.
   const serialized = await wallet.signTransaction(txParams as never);

@@ -54,12 +54,21 @@ test('ledger SQL is account-side only', () => {
   assert.ok(!ledger.includes('OR "counterAccount"'));
 });
 
-test('scanner attribution never funds escrow by amount coincidence', () => {
-  // no intendedOrderId -> order intents excluded
+test('scanner attribution locks escrow for exact-amount order deposits; explicit order context never guesses', () => {
+  // explicit intendedOrderId -> only that order's open intent, else null (no fall-through)
   assert.ok(tier.includes('args.intendedOrderId'));
-  assert.ok(tier.includes('Amount coincidence NEVER'));
-  const block = tier.split('if (args.intendedOrderId)')[1].split('// 2)')[0];
+  const block = tier.split('if (args.intendedOrderId)')[1].split('// 1)')[0];
   assert.ok(block.includes('return null'));
+  assert.ok(block.includes('String(i.orderId) === String(args.intendedOrderId)'));
+  // automatic scanner (no intendedOrderId): exact-amount ORDER-BOUND intent wins
+  assert.ok(tier.includes('!!i.orderId && i.expectedAmount != null && amountsEqual'));
+  // plain top-up fallback excludes order-bound and pool intents
+  assert.ok(tier.includes("!i.orderId && i.kind !== 'POOL'"));
+});
+
+test('creditTopUp never consumes an order-bound or POOL intent', () => {
+  assert.ok(escrow.includes("orderId: null, kind: { not: 'POOL' }"));
+  assert.ok(escrow.includes('Deposit intent belongs to an order; escrow deposits are locked through the order deposit path'));
 });
 
 test('address collision refuses a foreign row', () => {

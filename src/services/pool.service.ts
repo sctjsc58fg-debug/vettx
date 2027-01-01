@@ -5,11 +5,12 @@ import { env } from '../config/env.js';
 import { walletService, XMR_POOL_SUBADDRESS_INDEX } from './wallet.service.js';
 import { chainService } from './chain.service.js';
 import { sendFromUserWallet } from '../utils/signer.js';
+import { lookupBroadcastRemote } from '../utils/signerClient.js';
 import { poolDenominations, poolAccountName, requiredConfirmations, explorerTxUrl } from '../config/networks.js';
-import { parseDecimalToBigInt, bigintToDecimalString } from '../utils/money.js';
-import { canonicalAmount, amountsEqual, shuffleIds, debitExact, poolTagWindow, poolTagStep, poolTagSlots, isPrivacyExempt, distinctUsers, privacyDelaySec } from '../utils/poolMath.mjs';
+import { parseDecimalToBigInt, bigintToDecimalString, poolNetworkFeeFor } from '../utils/money.js';
+import { canonicalAmount, amountsEqual, shuffleIds, debitExact, poolTagWindow, poolTagStep, poolUsableTagSlots, isPrivacyExempt, distinctUsers, privacyDelaySec } from '../utils/poolMath.mjs';
 import { encryptField } from '../utils/cryptoField.js';
-import { ledgerBalanceBigInt, lockWalletAccountTx } from '../utils/ledger.js';
+import { ledgerBalanceBigInt, lockWalletAccountTx, applyLedgerBalanceDeltaTx, ledgerSignedDeltaBigInt } from '../utils/ledger.js';
 import { screenAddress } from '../utils/screen.js';
 import { auditLog } from '../utils/audit.js';
 import { isValidAddressForNetwork, normalizeEvmAddress } from '../utils/address.js';
@@ -19,9 +20,15 @@ import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '.
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
 import { STAFF_POOL_PAYOUT_SELECT, STAFF_LIST_NESTED_CAP, serializeMixerBatchForStaff, serializePoolPayoutForStaff, stripForbiddenStaffFields } from '../utils/staffSerializers.js';
 import { normalizeTxHash, solanaCreditRecordedOnSiblingNetwork } from '../utils/txHash.js';
+import { assertNotPlatformOriginatedTransfer } from '../utils/transferOrigin.js';
 type Actor = { id: string; role: Role };
 const isStaff = (a: Actor) => a.role === Role.ADMIN || a.role === Role.MODERATOR;
 export const POOL_OWNER_ID = '__pool__';
+/** Cap on concurrently open (unexpired) pool deposit intents per user/network/asset.
+ *  Opening intents is free and each one holds a unique tag slot for
+ *  DEPOSIT_EXPIRY_MINUTES; without a cap one account could hoard the tag window
+ *  (or flood the open-intent table) at no cost. */
+export const MAX_OPEN_POOL_INTENTS_PER_USER = 10;
 export function clampPrivacyRange(minSec: any, maxSec: any) {
     let lo = Math.max(0, Math.floor(Number(minSec) || 0));
     let hi = Math.max(lo, Math.floor(Number(maxSec) || lo));
@@ -33,13 +40,23 @@ export function clampPrivacyRange(minSec: any, maxSec: any) {
         lo = hi;
     return { minDelaySec: lo, maxDelaySec: hi };
 }
-export async function getPrivacySettings(userId: any, network: any, asset: any) {
-    const u = await prisma.user.findUnique({ where: { id: userId }, select: { privacyModeEnabled: true, privacyMinDelaySec: true, privacyMaxDelaySec: true } });
+/**
+ * Tx-aware privacy settings read. Callers already inside an interactive
+ * transaction MUST use this with their tx client: the global prisma client
+ * would check out a SECOND pool connection while the transaction still holds
+ * its own, so concurrent withdrawals starve a small connection pool. There
+ * are no global prisma calls left inside any transaction callback.
+ */
+export async function getPrivacySettingsWith(client: any, userId: any, network: any, asset: any) {
+    const u = await client.user.findUnique({ where: { id: userId }, select: { privacyModeEnabled: true, privacyMinDelaySec: true, privacyMaxDelaySec: true } });
     const exempt = isPrivacyExempt(network, asset);
     if (!u || !u.privacyModeEnabled || exempt)
         return { enabled: false, minDelaySec: env.PRIVACY_MIN_DELAY_SEC, maxDelaySec: env.PRIVACY_MAX_DELAY_SEC, exempt };
     const { minDelaySec, maxDelaySec } = clampPrivacyRange(u.privacyMinDelaySec, u.privacyMaxDelaySec);
     return { enabled: true, minDelaySec, maxDelaySec, exempt: false };
+}
+export async function getPrivacySettings(userId: any, network: any, asset: any) {
+    return getPrivacySettingsWith(prisma, userId, network, asset);
 }
 export async function setPrivacySettings(userId: any, input: any) {
     const range = clampPrivacyRange(input.minDelaySec ?? env.PRIVACY_MIN_DELAY_SEC, input.maxDelaySec ?? env.PRIVACY_MAX_DELAY_SEC);
@@ -143,7 +160,10 @@ async function consumeStepUpTx(tx: any, userId: any, totp: any) {
         throw new ConflictError('Authenticator code was used concurrently; request a new code');
 }
 async function ledgerTx(tx: any, a: any) {
-    return tx.escrowLedgerEntry.create({ data: { userId: a.userId, entryType: a.type, account: a.account, counterAccount: a.counter, amount: new Prisma.Decimal(a.amount), asset: a.asset, network: a.network, txRef: a.txRef, idempotencyKey: a.idem, memo: a.memo } });
+    const entry = await tx.escrowLedgerEntry.create({ data: { userId: a.userId, entryType: a.type, account: a.account, counterAccount: a.counter, amount: new Prisma.Decimal(a.amount), asset: a.asset, network: a.network, txRef: a.txRef, idempotencyKey: a.idem, memo: a.memo } });
+    // Same-transaction balance table update (O(1) reads; never drifts).
+    await applyLedgerBalanceDeltaTx(tx, { account: a.account, asset: a.asset, network: a.network, signedDeltaBig: ledgerSignedDeltaBigInt(a.type, a.amount) });
+    return entry;
 }
 /**
  * Notes belonging to a still-open mixed withdrawal are RESERVED for that
@@ -177,10 +197,51 @@ function publicNote(n: any) {
 function publicPayout(p: any) {
     return { id: p.id, network: p.network, asset: p.asset, denomination: p.denomination.toString(), toAddress: p.toAddress, status: p.status, txHash: p.txHash, queuedAt: p.queuedAt, broadcastAt: p.broadcastAt, createdAt: p.createdAt, notBeforeAt: p.notBeforeAt ?? null };
 }
-export async function mintPoolNoteTx(tx: any, a: any) {
+/**
+ * Amount actually moved/locked per balance-funded note: the fixed
+ * denomination PLUS the explicit pool network fee charged at entry. The
+ * original user debit row (WITHDRAWAL on user:<id>:available with txRef =
+ * note id) is authoritative so a later fee-config change can never alter what
+ * a sweep sends or what a failure refunds. Fixture notes without a debit row
+ * fall back to denomination + current fee.
+ */
+export async function poolFundDebitBigInt(client: any, note: { id: string; userId: string; denomination: any; asset: string }): Promise<bigint> {
+    const denom = parseDecimalToBigInt(note.denomination.toString());
+    const row = await client.escrowLedgerEntry.findFirst({
+        where: { userId: note.userId, account: 'user:' + note.userId + ':available', txRef: note.id, entryType: LedgerEntryType.WITHDRAWAL },
+        orderBy: { createdAt: 'asc' }, select: { amount: true },
+    }).catch(() => null);
+    if (row) {
+        try {
+            const v = parseDecimalToBigInt(row.amount.toString());
+            if (v >= denom) return v;
+        }
+        catch { /* fall through to fallback */ }
+    }
+    return denom + poolNetworkFeeFor(note.asset, process.env);
+}
+export function poolNoteCreateData(a: any, id?: string) {
     const commitmentHash = 'poolcommit:' + createHash('sha256').update(['pool-note', a.network, a.asset, a.denom, randomUUID(), randomBytes(16).toString('hex')].join(':')).digest('hex');
     const auditEnc = encryptField(JSON.stringify({ userId: a.userId, source: a.source, depositIntentId: a.depositIntentId ?? null, txHash: a.txHash ?? null, fundKey: a.fundKey ?? null }));
-    return tx.poolNote.create({ data: { userId: a.userId, network: a.network, asset: a.asset, denomination: new Prisma.Decimal(a.denom), commitmentHash, status: a.noteStatus ?? 'UNSPENT', depositIntentId: a.depositIntentId, auditEnc } });
+    const data: any = { userId: a.userId, network: a.network, asset: a.asset, denomination: new Prisma.Decimal(a.denom), commitmentHash, status: a.noteStatus ?? 'UNSPENT', depositIntentId: a.depositIntentId, auditEnc };
+    // Callers that need the ids up front (batch mint) supply them; single
+    // inserts keep the schema's cuid default.
+    if (id) data.id = id;
+    return data;
+}
+export async function mintPoolNoteTx(tx: any, a: any) {
+    return tx.poolNote.create({ data: poolNoteCreateData(a) });
+}
+/**
+ * Batch note mint for mixed withdrawals: one INSERT for all parts, ids
+ * generated up front so matching ledger rows can reference them. Must run
+ * inside the caller's transaction (same tx as the ledger + balance updates).
+ */
+export async function mintPoolNotesBatchTx(tx: any, items: any[]): Promise<Array<{ id: string; denom: string }>> {
+    if (!items.length) return [];
+    const data = items.map((a) => poolNoteCreateData(a, randomUUID()));
+    await tx.poolNote.createMany({ data });
+    return data.map((d: any, i: number) => ({ id: d.id, denom: items[i]!.denom }));
 }
 export async function creditPoolDepositTx(tx: any, a: any) {
     // Canonical hash only: callers pass VerifiedTx.txHash, and this re-normalisation
@@ -203,7 +264,17 @@ export async function creditPoolDepositTx(tx: any, a: any) {
     if (!storedDenom && !poolDenominations(a.network, a.asset).some((d) => amountsEqual(d, passedDenom)))
         throw new ValidationError('Pool deposit mint denomination ' + passedDenom + ' is not a listed denomination and the intent has no stored denomination');
     const denom = storedDenom ?? passedDenom;
-    const existing = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-deposit:' + a.network + ':' + a.txHash } });
+    // Defence in depth (callers pass through creditTopUp's full origin check):
+    // a tx broadcast by the platform signer is an internal sweep/payout and can
+    // never mint a pool note.
+    await assertNotPlatformOriginatedTransfer(tx, { network: a.network, txHash: a.txHash });
+    // ONE uniqueness key per on-chain transfer, shared with top-up/order
+    // credits ('deposit:<network>:<txHash>'). Legacy 'pool-deposit:' rows from
+    // before the unification are still honoured to prevent a second credit.
+    const existing = await tx.escrowLedgerEntry.findFirst({
+        where: { idempotencyKey: { in: ['deposit:' + a.network + ':' + a.txHash, 'pool-deposit:' + a.network + ':' + a.txHash] } },
+        select: { id: true },
+    });
     if (existing)
         return { duplicate: true };
     // Mint-side double-credit guard (defence in depth, independent of callers):
@@ -213,7 +284,7 @@ export async function creditPoolDepositTx(tx: any, a: any) {
         return { duplicate: true };
     const account = poolAccountName(a.network, a.asset, denom);
     await claimBucket(tx, account);
-    await ledgerTx(tx, { userId: a.userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'deposit:' + a.txHash, amount: denom, asset: a.asset, network: a.network, txRef: a.txHash, idem: 'pool-deposit:' + a.network + ':' + a.txHash, memo: 'pool deposit credit (fixed denomination)' });
+    await ledgerTx(tx, { userId: a.userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'deposit:' + a.txHash, amount: denom, asset: a.asset, network: a.network, txRef: a.txHash, idem: 'deposit:' + a.network + ':' + a.txHash, memo: 'pool deposit credit (fixed denomination)' });
     const note = await mintPoolNoteTx(tx, { userId: a.userId, network: a.network, asset: a.asset, denom, source: 'deposit', depositIntentId: a.intentId, txHash: a.txHash });
     await tx.depositIntent.update({ where: { id: a.intentId }, data: { status: DepositStatus.CREDITED, receivedAmount: new Prisma.Decimal(denom), txHash: a.txHash, confirmations: a.confirmations, requiredConfirmations: requiredConfirmations(a.network), explorerUrl: explorerTxUrl(a.network, a.txHash), creditedAt: new Date() } });
     return { credited: true, noteId: note.id, denomination: denom };
@@ -267,19 +338,38 @@ export class PoolService {
         // TRX/XRP 10^6 -- see poolMath poolTagSlots). If every slot in this
         // denomination's window is held by an open intent, fail closed instead
         // of minting outside the window; slots free up as intents expire.
+        // Free-to-open intents must not let one account hoard the tag window:
+        // cap unexpired open POOL intents per user/network/asset. Expired rows
+        // (whether or not the reconciler has flipped them to EXPIRED yet) do
+        // not count.
+        const openNow = new Date();
+        const openMine = await prisma.depositIntent.count({ where: { userId, network, asset, kind: 'POOL', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: openNow } }] } });
+        if (openMine >= MAX_OPEN_POOL_INTENTS_PER_USER)
+            throw new ConflictError('Too many open pool deposit intents for ' + network + '/' + asset + ' (limit ' + MAX_OPEN_POOL_INTENTS_PER_USER + '); pay or wait for one to expire before creating another');
         const denomsForAsset = poolDenominations(network, asset);
         const tagWindow = poolTagWindow(denomsForAsset);
         const tagStep = poolTagStep(asset);
-        const tagSlots = poolTagSlots(denomsForAsset, asset);
+        // Explicit pool network fee charged ON TOP of the denomination: the
+        // depositor sends denomination + fee + tag; the note still mints the
+        // full fixed denomination and the fee stays in the hot wallet to pay
+        // the payout's chain gas (payouts always send the full denomination).
+        // The fee is reserved INSIDE the capped tag window, so the tagged ask
+        // stays strictly below denomination + window (never the next tier).
+        const feeBig = poolNetworkFeeFor(asset, process.env);
+        const tagSlots = poolUsableTagSlots(denomsForAsset, asset, feeBig);
         if (tagWindow == null || tagStep == null || tagSlots < 1n)
-            throw new ConflictError('Pool deposit tags are not configured for ' + network + '/' + asset + '; refusing to create an uncapped deposit intent');
+            throw new ConflictError('Pool deposit tags are not configured for ' + network + '/' + asset + ', or the pool network fee POOL_NETWORK_FEE_' + asset + ' (' + bigintToDecimalString(feeBig) + ') leaves no room inside the ' + bigintToDecimalString(tagWindow ?? 0n) + ' tag window; refusing to create an uncapped or over-window deposit intent');
         const denomBig = parseDecimalToBigInt(denom);
         let exactAmount = null;
         const maxAttempts = tagSlots < 1000n ? Number(tagSlots) : 1000;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             const k = ((BigInt(seq) + BigInt(attempt) - 1n) % tagSlots) + 1n;
-            const candidate = bigintToDecimalString(denomBig + k * tagStep);
-            const clash = await prisma.depositIntent.findFirst({ where: { network, asset, kind: 'POOL', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, expectedAmount: new Prisma.Decimal(candidate) }, select: { id: true } });
+            const candidate = bigintToDecimalString(denomBig + feeBig + k * tagStep);
+            // A tag slot is held only by an UNEXPIRED open intent: rows past
+            // expiresAt free their slot even before the reconciler flips them
+            // to EXPIRED (they never used to flip at all, permanently wedging
+            // the window).
+            const clash = await prisma.depositIntent.findFirst({ where: { network, asset, kind: 'POOL', status: { in: [DepositStatus.PENDING, DepositStatus.CONFIRMING] }, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }], expectedAmount: new Prisma.Decimal(candidate) }, select: { id: true } });
             if (!clash) {
                 exactAmount = candidate;
                 break;
@@ -295,7 +385,7 @@ export class PoolService {
         // address -> pool link the mixer exists to break. Privacy mode only
         // randomizes WITHDRAWAL timing (notBeforeAt) and rotates sweep origins.
         const intent = await prisma.depositIntent.create({ data: { userId, depositAddressId: poolAddrRow.id, network, asset, kind: 'POOL', denomination: new Prisma.Decimal(denom), expectedAmount: new Prisma.Decimal(exactAmount), requiredConfirmations: requiredConfirmations(network), expiresAt: new Date(Date.now() + env.DEPOSIT_EXPIRY_MINUTES * 60000) } });
-        return { poolAddress, depositAddress: poolAddress, intentId: intent.id, network, asset, denomination: denom, exactAmount, kind: 'POOL', privacyMode: usePrivacy, derivationIndex: poolIndex };
+        return { poolAddress, depositAddress: poolAddress, intentId: intent.id, network, asset, denomination: denom, exactAmount, networkFee: bigintToDecimalString(feeBig), kind: 'POOL', privacyMode: usePrivacy, derivationIndex: poolIndex };
     }
     async fundFromBalance(userId: string, input: any) {
         assertMixerEnabled();
@@ -318,13 +408,21 @@ export class PoolService {
             }
             await tx.walletAccount.upsert({ where: { userId }, update: {}, create: { userId } });
             await lockWalletAccountTx(tx, userId);
+            // Explicit, disclosed network fee on top of the denomination: the
+            // user is debited denom + fee and the sweep moves denom + fee to
+            // the shared hot wallet, so the note mints the full denomination
+            // and the fee funds the pool payout's chain gas (payouts send the
+            // full denomination, never denom - reserve).
+            const denomBig = parseDecimalToBigInt(denom);
+            const feeBig = poolNetworkFeeFor(input.asset, process.env);
+            const totalBig = denomBig + feeBig;
             const bal = await walletBalanceTx(tx, userId, input.network, input.asset);
-            if (bal < parseDecimalToBigInt(denom))
-                throw new ValidationError('Insufficient balance: have ' + bigintToDecimalString(bal) + ' need ' + denom);
+            if (bal < totalBig)
+                throw new ValidationError('Insufficient balance: have ' + bigintToDecimalString(bal) + ' need ' + bigintToDecimalString(totalBig) + ' (' + denom + ' ' + input.asset + ' denomination + ' + bigintToDecimalString(feeBig) + ' ' + input.asset + ' network fee)');
             await claimBucket(tx, account);
             const note = await mintPoolNoteTx(tx, { userId, network: input.network, asset: input.asset, denom, source: 'balance', fundKey: input.idempotencyKey, noteStatus: 'SWEEPING' });
-            await ledgerTx(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'pool-note:' + note.id, amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund:' + input.idempotencyKey, memo: 'balance to pool note (claim before sweep; note SWEEPING until coins reach pool hot wallet)' });
-            await ledgerTx(tx, { userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'user:' + userId + ':available', amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund-credit:' + input.idempotencyKey, memo: 'pool credit from user balance (pending on-chain sweep user->pool)' });
+            await ledgerTx(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'pool-note:' + note.id, amount: bigintToDecimalString(totalBig), asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund:' + input.idempotencyKey, memo: 'balance to pool note (denomination + explicit network fee; claim before sweep, note SWEEPING until coins reach pool hot wallet)' });
+            await ledgerTx(tx, { userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'user:' + userId + ':available', amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund-credit:' + input.idempotencyKey, memo: 'pool credit from user balance (pending on-chain sweep user->pool; network fee retained by pool hot wallet for payout gas)' });
             return { duplicate: false, note };
         });
         if (claimed.duplicate) {
@@ -373,17 +471,17 @@ export class PoolService {
         }
         const poolIndex = note0.network === Network.MONERO ? XMR_POOL_SUBADDRESS_INDEX : 0;
         const poolAddress = await walletService.providerRef.deriveAddress(POOL_OWNER_ID, note0.network, note0.asset, poolIndex);
-        // Fee budgeting: a native send pays amount + gas from the sender's
-        // balance, so sweeping the exact denomination from a deposit holding
-        // exactly that much can NEVER broadcast. Send denomination - one gas
-        // reserve (denomination > reserve enforced at fund time); the reserve
-        // is the user's own gas, never pooled funds.
-        const { gasReserveFor } = await import('../utils/money.js');
-        const reserveBig = gasReserveFor(note0.asset, process.env);
-        const denomBig = parseDecimalToBigInt(note0.denomination.toString());
-        if (denomBig <= reserveBig)
-            throw new ValidationError('Pool denomination ' + note0.denomination.toString() + ' ' + note0.asset + ' does not exceed the configured gas reserve (' + bigintToDecimalString(reserveBig) + '); sweeping it would send the exact amount with nothing left for network fees -- lower GAS_RESERVE_' + note0.asset + ' or raise the denomination');
-        const amount = bigintToDecimalString(denomBig - reserveBig);
+        // Full-value sweep: the note was funded with denomination + explicit
+        // network fee (debited from the user at entry), and the sweep moves
+        // EXACTLY that amount to the pool hot wallet. The hot wallet therefore
+        // receives at least the full denomination per note (plus the fee that
+        // funds the payout's gas), so pooled principal is never reduced by a
+        // hidden reserve. The sweep's own chain fee is paid by the sender
+        // (user deposit address) on top of the amount, as for any native send.
+        const sweepBig = await poolFundDebitBigInt(prisma, { id: note0.id, userId: note0.userId, denomination: note0.denomination, asset: note0.asset });
+        if (sweepBig <= 0n)
+            throw new ValidationError('Pool note ' + note0.id + ' has a non-positive sweep amount; refusing to broadcast');
+        const amount = bigintToDecimalString(sweepBig);
         let txHash;
         try {
             const sent = await walletService.providerRef.send({
@@ -444,7 +542,13 @@ export class PoolService {
                 return;
             const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-fund-reversal:' + noteId } });
             if (!already) {
-                await ledgerTx(tx, { userId: note.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + note.userId + ':available', counter: 'pool-note:' + noteId, amount: note.denomination.toString(), asset: note.asset, network: note.network, txRef: noteId, idem: 'pool-fund-reversal:' + noteId, memo: 'pool sweep failure reversal of balance debit: ' + reason.slice(0, 200) });
+                // Restore the FULL original debit (denomination + explicit
+                // network fee): the user paid both at entry and the sweep never
+                // landed, so both must come back. The pool account is reversed
+                // by the minted denomination only (the fee was never credited
+                // to the denomination account).
+                const refundBig = await poolFundDebitBigInt(tx, { id: note.id, userId: note.userId, denomination: note.denomination, asset: note.asset });
+                await ledgerTx(tx, { userId: note.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + note.userId + ':available', counter: 'pool-note:' + noteId, amount: bigintToDecimalString(refundBig), asset: note.asset, network: note.network, txRef: noteId, idem: 'pool-fund-reversal:' + noteId, memo: 'pool sweep failure reversal of balance debit (denomination + network fee): ' + reason.slice(0, 180) });
                 await ledgerTx(tx, { type: LedgerEntryType.REVERSAL, account: poolAccountName(note.network, note.asset, note.denomination.toString()), counter: 'pool-note:' + noteId, amount: note.denomination.toString(), asset: note.asset, network: note.network, txRef: noteId, idem: 'pool-fund-credit-reversal:' + noteId, memo: 'pool sweep failure reversal of pool credit' });
             }
         });
@@ -558,7 +662,7 @@ export class PoolService {
             const claimed = await tx.poolNote.updateMany({ where: { id: { in: ids }, userId, network: input.network, asset: input.asset, denomination: new Prisma.Decimal(denom), status: 'UNSPENT' }, data: { status: 'SPENT', spentAt: new Date() } });
             if (claimed.count !== ids.length)
                 throw new ValidationError('One or more notes are not spendable (already spent, wrong denomination, or not yours)');
-            const privBase = await getPrivacySettings(userId, input.network, input.asset);
+            const privBase = await getPrivacySettingsWith(tx, userId, input.network, input.asset);
             const priv = { ...privBase, enabled: (input.privacyMode ?? privBase.enabled) && !privBase.exempt };
             const payouts = [];
             for (let i = 0; i < ids.length; i++) {
@@ -678,8 +782,9 @@ export class PoolService {
             await tx.mixerBatch.update({ where: { id: batch.id }, data: { status: 'CLOSED', totalAmount: new Prisma.Decimal(bigintToDecimalString(total)), itemCount: order.length } });
             return { batchId: batch.id, order, total: bigintToDecimalString(total) };
         });
+        const { jobService: jm } = await import('./job.service.js');
         for (const pid of claimed.order)
-            await prisma.backgroundJob.create({ data: { type: 'BROADCAST_POOL_PAYOUT', payload: { payoutId: pid } } });
+            await jm.enqueue('BROADCAST_POOL_PAYOUT', { payoutId: pid, network }, 'pool-payout:' + pid);
         // Selective select + staff serialization. The claim above is bounded
         // (take:1000), so take:1000 here returns every payout just settled —
         // and moderators no longer receive shuffleSeed/full toAddresses via
@@ -716,6 +821,114 @@ export class PoolService {
         const data = rows.map((p) => serializePoolPayoutForStaff(p as never, actor));
         return buildPaginatedResponse(stripForbiddenStaffFields(data, actor), total, page, limit);
     }
+    /**
+     * Exact amount a pool payout broadcasts: the FULL fixed denomination.
+     * Payouts never subtract a gas reserve (that silently turned a 0.001 BTC
+     * or 10 TRX withdrawal into half its value). Chain gas is paid by the
+     * shared hot wallet out of the explicit per-note network fee collected at
+     * entry (denomination + fee stays in the hot wallet per note), so the
+     * recipient receives exactly the denomination and pooled principal is
+     * never spent on gas.
+     */
+    private payoutSendAmount(p: { asset: any; denomination: any }): string {
+        const denom = parseDecimalToBigInt(p.denomination.toString());
+        if (denom <= 0n)
+            throw new ValidationError('Pool payout denomination must be positive; refusing to broadcast');
+        return bigintToDecimalString(denom);
+    }
+    /**
+     * Proof-of-broadcast state for one pool payout. Only 'not-sent' may ever
+     * be failed/refunded:
+     *  - 'confirmed': a real on-chain transfer proven by its EXACT hash
+     *    (recorded txHash, or the signer's pre-broadcast signed hash);
+     *  - 'not-sent': positively proven nothing left our signer -- it refused
+     *    before broadcast (row FAILED) or never even claimed this payout's
+     *    correlationId (NOT_FOUND), or the send could not be constructed
+     *    (invalid non-positive payout amount);
+     *  - 'unknown': everything else (timeout after send, signer unreachable,
+     *    UNKNOWN row, hash not yet visible). A tx may still confirm, so the
+     *    payout must stay BROADCAST with its note/debit claimed.
+     */
+    private async payoutBroadcastState(p: any): Promise<{ state: 'confirmed'; txHash: string } | { state: 'not-sent' } | { state: 'unknown' }> {
+        // 1. A recorded hash can only ever be resolved as confirmed or unknown,
+        //    never as "not sent": the tx may simply not be visible right now.
+        if (p.txHash) {
+            const v = await chainService.verifyTx(p.network, p.txHash, p.asset).catch(() => null);
+            return v ? { state: 'confirmed', txHash: v.txHash } : { state: 'unknown' };
+        }
+        let amount: string;
+        try {
+            amount = this.payoutSendAmount(p);
+        }
+        catch {
+            // broadcastPayout throws before calling the signer for this payout.
+            return { state: 'not-sent' };
+        }
+        // 2. Exact-hash discovery: the signer persists the signed hash BEFORE
+        //    broadcasting, so a landed payout is proven by that exact tx.
+        const corr = 'pool_' + p.id;
+        const discovered = await walletService.discoverOutgoingTx({
+            userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount, toAddress: p.toAddress,
+            after: p.broadcastAt ?? p.createdAt, correlationId: corr,
+        }).catch(() => null);
+        if (discovered)
+            return { state: 'confirmed', txHash: discovered };
+        // 3. The signer's own record is the only proof of a definite non-send.
+        //    null = signer unreachable -> inconclusive, NOT a refusal.
+        const row = await lookupBroadcastRemote(corr);
+        if (row && (row.status === 'FAILED' || row.status === 'NOT_FOUND'))
+            return { state: 'not-sent' };
+        return { state: 'unknown' };
+    }
+    /** Mark a payout CONFIRMED with its proven txHash, then settle parent/batch. */
+    private async markPayoutConfirmed(p: any, txHash: string) {
+        const upd = await prisma.poolPayout.updateMany({
+            where: { id: p.id, status: { in: ['QUEUED', 'BROADCAST'] } },
+            data: { status: 'CONFIRMED', txHash, broadcastAt: p.broadcastAt ?? new Date() },
+        });
+        if (upd.count === 0)
+            return;
+        await prisma.$transaction(async (tx) => { if (p.withdrawalId)
+            await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
+        await this.maybeSettleBatch(p.batchId).catch(() => undefined);
+    }
+    /**
+     * Reconcile pool payouts left in BROADCAST: confirm them when the exact tx
+     * is proven on-chain, fail + refund ONLY with positive proof that nothing
+     * was sent (otherwise stay claimed for discovery/operator resolution).
+     */
+    async reconcileBroadcastPayouts(graceMinutes: number = 15, limit: number = 50) {
+        const cutoff = new Date(Date.now() - graceMinutes * 60 * 1000);
+        const payouts = await prisma.poolPayout.findMany({
+            where: { status: 'BROADCAST', updatedAt: { lt: cutoff } },
+            orderBy: { updatedAt: 'asc' }, take: limit,
+        });
+        const out = { confirmed: 0, failed: 0, unknown: 0 };
+        for (const p of payouts) {
+            try {
+                const proof = await this.payoutBroadcastState(p);
+                if (proof.state === 'confirmed') {
+                    await this.markPayoutConfirmed(p, proof.txHash);
+                    out.confirmed++;
+                }
+                else if (proof.state === 'not-sent') {
+                    const r = await this.failPayout(p.id, 'reconcile: no broadcast was ever sent for this payout (signer never sent or definitely refused); refunded');
+                    if (r.failed)
+                        out.failed++;
+                    else
+                        out.unknown++;
+                }
+                else {
+                    out.unknown++;
+                    await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'POOL_PAYOUT_STUCK_UNKNOWN', entityType: 'PoolPayout', entityId: p.id, userId: p.userId, amount: p.denomination.toString(), asset: p.asset, network: p.network, details: { note: 'broadcast outcome unknown; debit and note stay claimed (never auto-refunded on uncertainty)' } }).catch(() => undefined);
+                }
+            }
+            catch {
+                out.unknown++;
+            }
+        }
+        return out;
+    }
     async broadcastPayout(payoutId: any) {
         const p = await prisma.poolPayout.findUnique({ where: { id: payoutId } });
         if (!p)
@@ -743,10 +956,7 @@ export class PoolService {
             const v = await chainService.verifyTx(p.network, p.txHash, p.asset).catch(() => null);
             if (!v)
                 throw new Error('Existing pool payout txHash could not be re-verified; refusing to resend');
-            await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED' } });
-            await prisma.$transaction(async (tx) => { if (p.withdrawalId)
-                await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
-            await this.maybeSettleBatch(p.batchId);
+            await this.markPayoutConfirmed(p, v.txHash ?? p.txHash);
             return { duplicate: true };
         }
         if (env.CHAIN_PROVIDER !== 'real' || !env.SIGNER_ENABLED) {
@@ -754,78 +964,116 @@ export class PoolService {
         }
         // Retry after an ambiguous failure: prove THIS payout by its signer-recorded
         // exact hash before any re-send (never by a look-alike identical payout).
+        // Discovery expects the EXACT amount actually sent — the full fixed
+        // denomination (payoutSendAmount); verifyExactTxHash compares
+        // receivedAmount === expected amount exactly, so any other amount would
+        // miss a landed payout and a retry would re-send from the pool.
+        const payoutAmount = this.payoutSendAmount(p);
         if (env.SIGNER_ENABLED) {
-            // Discovery must expect the NET amount actually sent (denomination
-            // minus the gas reserve), not the full denomination: verifyExactTxHash
-            // compares receivedAmount === expected amount exactly, so expecting
-            // denom would miss a landed payout and a retry would re-send from
-            // the pool (double payout). Mirror the send-amount computation.
-            const { gasReserveFor: discGasReserve } = await import('../utils/money.js');
-            const discReserve = discGasReserve(p.asset, process.env);
-            const discDenomBig = parseDecimalToBigInt(p.denomination.toString());
-            const discAmount = discDenomBig > discReserve ? bigintToDecimalString(discDenomBig - discReserve) : p.denomination.toString();
-            const discovered = await walletService.discoverOutgoingTx({ userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: discAmount, toAddress: p.toAddress, after: p.broadcastAt ?? p.createdAt, correlationId: "pool_" + payoutId }).catch(() => null);
+            const discovered = await walletService.discoverOutgoingTx({ userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: payoutAmount, toAddress: p.toAddress, after: p.broadcastAt ?? p.createdAt, correlationId: "pool_" + payoutId }).catch(() => null);
             if (discovered) {
-                await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED', txHash: discovered, broadcastAt: p.broadcastAt ?? new Date() } });
-                await prisma.$transaction(async (tx) => { if (p.withdrawalId)
-                    await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
-                await this.maybeSettleBatch(p.batchId);
+                await this.markPayoutConfirmed(p, discovered);
                 return { txHash: discovered, duplicate: true };
             }
         }
-        // Fee budgeting: the pool hot wallet pays denomination + gas per
-        // payout, so sending the exact denomination drains pooled funds by the
-        // gas on every payout (and any payout into an exactly-funded hot
-        // wallet can never broadcast). Send denomination - one gas reserve;
-        // the reserve stays in the hot wallet as the next payout's gas budget.
-        const { gasReserveFor: poolGasReserve } = await import('../utils/money.js');
-        const payoutGas = poolGasReserve(p.asset, process.env);
-        const denomBig2 = parseDecimalToBigInt(p.denomination.toString());
-        if (denomBig2 <= payoutGas)
-            throw new ValidationError('Pool denomination ' + p.denomination.toString() + ' ' + p.asset + ' does not exceed the configured gas reserve (' + bigintToDecimalString(payoutGas) + '); paying it would send the exact amount with nothing left for network fees -- lower GAS_RESERVE_' + p.asset + ' or raise the denomination');
-        const payoutAmount = bigintToDecimalString(denomBig2 - payoutGas);
-        const txHash = await sendFromUserWallet({ fromUserId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: payoutAmount, toAddress: p.toAddress, correlationId: "pool_" + payoutId });
-        await prisma.poolPayout.update({ where: { id: payoutId }, data: { status: 'CONFIRMED', txHash, broadcastAt: p.broadcastAt ?? new Date() } });
-        await prisma.$transaction(async (tx) => { if (p.withdrawalId)
-            await settleMixedWithdrawalTx(tx, p.withdrawalId); }).catch(() => undefined);
-        await this.maybeSettleBatch(p.batchId);
+        // Full-denomination payout: the hot wallet sends exactly the
+        // denomination and pays the chain fee on top from the explicit
+        // per-note network fee collected at entry (direct deposits: denomination
+        // + fee + tag; balance-funded: denomination + fee swept to the pool).
+        // Per note the hot wallet therefore receives >= denomination + fee and
+        // sends denomination + gas, staying solvent while the user receives the
+        // full fixed denomination.
+        let txHash: string;
+        try {
+            txHash = await sendFromUserWallet({ fromUserId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: payoutAmount, toAddress: p.toAddress, correlationId: "pool_" + payoutId });
+        }
+        catch (err) {
+            // A throw does NOT prove "not sent": the signer/RPC call can time
+            // out AFTER the tx landed. Mirror broadcastWithdrawal/sweepNoteToPool:
+            //  - discovered by exact hash -> CONFIRMED, never refund;
+            //  - signer positively refused before broadcast (definite) -> the
+            //    only case that may fail + refund;
+            //  - anything else is UNKNOWN: leave the payout BROADCAST with its
+            //    note and debit claimed. Refunding here paid the user back for
+            //    coins that could still confirm (and left the note SPENT with
+            //    no compensation for a standalone withdraw).
+            const reason = (err instanceof Error ? err.message : 'pool payout broadcast failed').slice(0, 500);
+            const definite = walletService.isDefiniteNoBroadcast(err);
+            const discovered = definite ? null : await walletService.discoverOutgoingTx({
+                userId: POOL_OWNER_ID, network: p.network, asset: p.asset, amount: payoutAmount, toAddress: p.toAddress,
+                after: p.broadcastAt ?? p.createdAt, correlationId: "pool_" + payoutId,
+            }).catch(() => null);
+            if (discovered) {
+                await this.markPayoutConfirmed(p, discovered);
+                await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'POOL_PAYOUT_DISCOVERED_AFTER_ERROR', entityType: 'PoolPayout', entityId: String(payoutId), userId: p.userId, amount: p.denomination.toString(), asset: p.asset, network: p.network, details: { txHash: discovered, sendError: reason.slice(0, 300) } }).catch(() => undefined);
+                return { txHash: discovered, duplicate: true };
+            }
+            if (definite) {
+                // Positive pre-broadcast refusal (bad address, signer ceiling,
+                // insufficient funds at sign time, ...): safe to fail + refund.
+                await this.failPayout(payoutId, 'pool payout broadcast definitively refused (nothing sent): ' + reason);
+                return { failed: true, reason };
+            }
+            await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'POOL_PAYOUT_BROADCAST_UNKNOWN', entityType: 'PoolPayout', entityId: String(payoutId), userId: p.userId, amount: p.denomination.toString(), asset: p.asset, network: p.network, details: { reason: reason.slice(0, 300), note: 'debit and note stay claimed; discovery/reconciler will confirm or prove not sent before any refund' } }).catch(() => undefined);
+            throw err; // job retries; a retry only re-discovers (signer never re-sends UNKNOWN)
+        }
+        await this.markPayoutConfirmed(p, txHash);
         return { txHash };
     }
     /**
-     * Fail one payout child (used by the reconciler when a child's note can
-     * never settle): mark FAILED and let settleMixedWithdrawalTx reverse the
-     * parent exactly once if no child confirmed.
+     * Fail one payout (reconciler / exhausted broadcast job): mark FAILED and
+     * settle the money side exactly once.
+     *
+     * PROOF-GATED: a payout is failed ONLY when we can positively prove its
+     * broadcast never left (signer refused before broadcast, or never even
+     * claimed the correlationId). If the tx is proven on-chain it is confirmed
+     * instead; if the outcome is UNKNOWN (or a txHash exists) the payout stays
+     * BROADCAST with its note/debit claimed -- refunding an UNKNOWN broadcast
+     * would hand the user spendable value while the original tx can still
+     * confirm (broadcastPayout -> failPayout double-pay/refund bug).
+     *
+     * On a proven failure:
+     *  - mixed child: settleMixedWithdrawalTx reverses the parent exactly once
+     *    when no sibling confirmed;
+     *  - standalone direct pool withdraw: the note is restored to UNSPENT and
+     *    the pool-spend debit is reversed, plus the velocity tallies.
      */
     async failPayout(payoutId: any, reason: any) {
         const p = await prisma.poolPayout.findUnique({ where: { id: payoutId } });
-        if (!p || p.status === 'CONFIRMED' || p.txHash)
-            return; // never fail a payout that may have broadcast
+        if (!p || p.status === 'CONFIRMED' || p.status === 'FAILED' || p.txHash)
+            return { failed: false as const };
+        const why = String(reason ?? '').slice(0, 500);
+        const proof = await this.payoutBroadcastState(p);
+        if (proof.state === 'confirmed') {
+            await this.markPayoutConfirmed(p, proof.txHash);
+            return { failed: false as const, confirmed: true as const };
+        }
+        if (proof.state !== 'not-sent') {
+            // No proof either way: never fail, never refund.
+            await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'POOL_PAYOUT_FAIL_REFUSED_UNKNOWN', entityType: 'PoolPayout', entityId: p.id, userId: p.userId, amount: p.denomination.toString(), asset: p.asset, network: p.network, details: { reason: why.slice(0, 300), note: 'broadcast outcome not proven not-sent; payout kept BROADCAST with note/debit claimed' } }).catch(() => undefined);
+            return { failed: false as const, unknown: true as const };
+        }
         await prisma.$transaction(async (tx) => {
             const cur = await tx.poolPayout.findUnique({ where: { id: payoutId } });
-            if (!cur || cur.status === 'CONFIRMED' || cur.txHash)
+            if (!cur || cur.status === 'CONFIRMED' || cur.status === 'FAILED' || cur.txHash)
                 return;
-            const firstFailure = cur.status !== 'FAILED';
-            await tx.poolPayout.update({ where: { id: payoutId }, data: { status: 'FAILED', failureReason: reason.slice(0, 500) } });
+            // Conditional claim: only the caller that flips the row to FAILED
+            // books the refund, so a concurrent fail/retry can never double-refund.
+            const claimed = await tx.poolPayout.updateMany({
+                where: { id: payoutId, status: cur.status, txHash: null },
+                data: { status: 'FAILED', failureReason: why },
+            });
+            if (claimed.count === 0)
+                return;
             if (cur.withdrawalId) {
                 await settleMixedWithdrawalTx(tx, cur.withdrawalId);
             }
-            else if (firstFailure) {
-                // Standalone pool withdraw booked the velocity tally in withdraw();
-                // restore it exactly once on the transition to FAILED (mixed
-                // withdrawals restore via their parent in settleMixedWithdrawalTx).
-                const acct = await tx.walletAccount.findUnique({ where: { userId: cur.userId } });
-                if (acct) {
-                    const restoredRaw = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(cur.denomination.toString());
-                    const data: { dailyWithdrawn: Prisma.Decimal; dailyWithdrawnUsd?: Prisma.Decimal } = { dailyWithdrawn: new Prisma.Decimal(restoredRaw > 0n ? bigintToDecimalString(restoredRaw) : '0') };
-                    const usd = usdValueScaled(cur.asset, cur.denomination.toString());
-                    if (usd != null) {
-                        const restoredUsd = parseDecimalToBigInt(acct.dailyWithdrawnUsd.toString()) - usd;
-                        data.dailyWithdrawnUsd = new Prisma.Decimal(restoredUsd > 0n ? bigintToDecimalString(restoredUsd) : '0');
-                    }
-                    await tx.walletAccount.update({ where: { userId: cur.userId }, data: data });
-                }
+            else {
+                await refundFailedStandalonePayoutTx(tx, cur, why);
             }
         });
+        await this.maybeSettleBatch(p.batchId).catch(() => undefined);
+        return { failed: true as const };
     }
     /**
      * Drive one mixed Withdrawal forward: sweep its notes, then (only when
@@ -896,7 +1144,7 @@ export class PoolService {
                     const again = await tx.poolPayout.findUnique({ where: { idempotencyKey: idem } });
                     return again;
                 }
-                const privAdv = await getPrivacySettings(w.userId, w.network, w.asset);
+                const privAdv = await getPrivacySettingsWith(tx, w.userId, w.network, w.asset);
                 const p = await tx.poolPayout.create({ data: { userId: w.userId, network: w.network, asset: w.asset, denomination: note.denomination, toAddress: w.toAddress, requestKey, idempotencyKey: idem, withdrawalId, notBeforeAt: privacyNotBefore(privAdv) } });
                 await tx.poolNote.update({ where: { id: nid }, data: { payoutId: p.id } });
                 await ledgerTx(tx, { userId: w.userId, type: LedgerEntryType.WITHDRAWAL, account: poolAccountName(w.network, w.asset, note.denomination.toString()), counter: 'pool-payout:' + p.id, amount: note.denomination.toString(), asset: w.asset, network: w.network, txRef: p.id, idem: 'pool-spend:' + p.id, memo: 'mixed withdrawal pool payout debit (note claimed before broadcast)' });
@@ -968,7 +1216,11 @@ export class PoolService {
                         return;
                     const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-fund-reversal:' + nid } });
                     if (!already) {
-                        await ledgerTx(tx, { userId: cur.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + cur.userId + ':available', counter: 'pool-note:' + nid, amount: cur.denomination.toString(), asset: cur.asset, network: cur.network, txRef: nid, idem: 'pool-fund-reversal:' + nid, memo: 'mixed withdrawal abort after successful sweep: user debit restored (operator to reconcile stranded pool coins): ' + reason.slice(0, 120) });
+                        // Restore the full original debit (denomination + explicit
+                        // network fee) for the aborted entry; reverse the pool
+                        // account by the minted denomination only.
+                        const refundBig = await poolFundDebitBigInt(tx, { id: cur.id, userId: cur.userId, denomination: cur.denomination, asset: cur.asset });
+                        await ledgerTx(tx, { userId: cur.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + cur.userId + ':available', counter: 'pool-note:' + nid, amount: bigintToDecimalString(refundBig), asset: cur.asset, network: cur.network, txRef: nid, idem: 'pool-fund-reversal:' + nid, memo: 'mixed withdrawal abort after successful sweep: user debit restored (denomination + network fee; operator to reconcile stranded pool coins): ' + reason.slice(0, 100) });
                         await ledgerTx(tx, { type: LedgerEntryType.REVERSAL, account: poolAccountName(cur.network, cur.asset, cur.denomination.toString()), counter: 'pool-note:' + nid, amount: cur.denomination.toString(), asset: cur.asset, network: cur.network, txRef: nid, idem: 'pool-fund-credit-reversal:' + nid, memo: 'mixed withdrawal abort: undo pool credit for settled sweep note' });
                     }
                 });
@@ -1008,6 +1260,64 @@ export class PoolService {
     }
 }
 /**
+ * Refund a DIRECT (note -> payout) pool withdrawal whose broadcast is PROVEN
+ * never sent. Runs inside the caller's transaction, after the payout row was
+ * conditionally flipped to FAILED. Exact inverse of PoolService.withdraw():
+ *   withdraw(): note UNSPENT -> SPENT + payoutId, ledger WITHDRAWAL on
+ *               pool:<net>:<asset>:<denom> (pool-spend:<payoutId>), tally booked
+ *   refund:     note SPENT -> UNSPENT (payoutId/spentAt cleared), ledger
+ *               ESCROW_REFUND on the pool account (pool-spend-reversal:<id>),
+ *               tally restored
+ * Previously only the tally was restored: the note stayed SPENT forever and
+ * the user's money was silently gone. Idempotent: the note restore is a
+ * conditional update on the exact state withdraw() left behind, and the
+ * ledger reversal is keyed.
+ */
+async function refundFailedStandalonePayoutTx(tx: any, cur: any, reason: string) {
+    // 1. Velocity tallies (booked at withdraw request time).
+    const acct = await tx.walletAccount.findUnique({ where: { userId: cur.userId } });
+    if (acct) {
+        const restoredRaw = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(cur.denomination.toString());
+        const data: { dailyWithdrawn: Prisma.Decimal; dailyWithdrawnUsd?: Prisma.Decimal } = { dailyWithdrawn: new Prisma.Decimal(restoredRaw > 0n ? bigintToDecimalString(restoredRaw) : '0') };
+        const usd = usdValueScaled(cur.asset, cur.denomination.toString());
+        if (usd != null) {
+            const restoredUsd = parseDecimalToBigInt(acct.dailyWithdrawnUsd.toString()) - usd;
+            data.dailyWithdrawnUsd = new Prisma.Decimal(restoredUsd > 0n ? bigintToDecimalString(restoredUsd) : '0');
+        }
+        await tx.walletAccount.update({ where: { userId: cur.userId }, data });
+    }
+    // 2. Give the user their note back -- only if it is still bound to THIS
+    //    payout in SPENT state (never resurrect a note that moved on).
+    const note = await tx.poolNote.findFirst({ where: { payoutId: cur.id, userId: cur.userId, status: 'SPENT' }, select: { id: true } });
+    if (!note)
+        return;
+    const restoredNote = await tx.poolNote.updateMany({
+        where: { id: note.id, payoutId: cur.id, status: 'SPENT' },
+        data: { status: 'UNSPENT', payoutId: null, spentAt: null },
+    });
+    if (restoredNote.count !== 1)
+        return;
+    // 3. Undo the pool-spend debit so poolBalance matches the UNSPENT note
+    //    again (without this the note is restored but unspendable: the pool
+    //    account is short the denomination). Credit-type entry on the pool
+    //    account reverses the WITHDRAWAL entry booked by withdraw().
+    const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-spend-reversal:' + cur.id }, select: { id: true } });
+    if (!already) {
+        await ledgerTx(tx, {
+            type: LedgerEntryType.ESCROW_REFUND,
+            account: poolAccountName(cur.network, cur.asset, cur.denomination.toString()),
+            counter: 'pool-payout:' + cur.id,
+            amount: cur.denomination.toString(),
+            asset: cur.asset,
+            network: cur.network,
+            txRef: cur.id,
+            idem: 'pool-spend-reversal:' + cur.id,
+            memo: 'standalone pool payout proven not broadcast: note restored UNSPENT and pool debit reversed: ' + reason.slice(0, 160),
+        });
+    }
+    await auditLog(tx, { actorId: 'system', actorRole: 'SYSTEM', action: 'POOL_PAYOUT_FAILED_REFUNDED', entityType: 'PoolPayout', entityId: cur.id, userId: cur.userId, amount: cur.denomination.toString(), asset: cur.asset, network: cur.network, details: { reason: reason.slice(0, 300), noteId: note.id } }).catch(() => undefined);
+}
+/**
  * PS: settle a parent mixed Withdrawal from its PoolPayout children.
  * Called from broadcastPayout after a payout CONFIRMs. Pure bookkeeping on
  * the parent row (no coins move here), so it is safe to call repeatedly:
@@ -1037,7 +1347,17 @@ export async function settleMixedWithdrawalTx(tx: any, withdrawalId: any) {
         // failWithdrawalWithReversal. Idempotent via withdrawal-reversal:<id>.
         const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdrawal-reversal:' + w.id } });
         if (!already) {
-            await ledgerTx(tx, { userId: w.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + w.userId + ':available', counter: 'withdrawal:' + w.id, amount: w.amount.toString(), asset: w.asset, network: w.network, txRef: w.id, idem: 'withdrawal-reversal:' + w.id, memo: 'mixed withdrawal failure reversal (all pool payouts failed before broadcast)' });
+            // Restore the FULL original debit: each part debited denomination +
+            // explicit network fee at request time (pool-fund:mixed-withdrawal),
+            // so the refund is the sum of those original debits (fallback:
+            // requested amount when no debit rows exist in a legacy fixture).
+            const noteRows = await tx.poolNote.findMany({ where: { id: { in: w.mixingPoolNoteIds ?? [] } }, select: { id: true, userId: true, denomination: true, asset: true } });
+            let refundBig = 0n;
+            for (const n of noteRows)
+                refundBig += await poolFundDebitBigInt(tx, n);
+            if (refundBig <= 0n)
+                refundBig = parseDecimalToBigInt(w.amount.toString());
+            await ledgerTx(tx, { userId: w.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + w.userId + ':available', counter: 'withdrawal:' + w.id, amount: bigintToDecimalString(refundBig), asset: w.asset, network: w.network, txRef: w.id, idem: 'withdrawal-reversal:' + w.id, memo: 'mixed withdrawal failure reversal (all pool payouts failed before broadcast; denomination + network fee per part)' });
             const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
             if (acct) {
                 const { usdValueScaled } = await import('../utils/withdrawalCaps.js');

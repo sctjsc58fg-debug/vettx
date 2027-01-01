@@ -94,6 +94,50 @@ export function gasReserveFor(asset, envLike) {
 }
 export function canAffordWithGas(balance, amount, reserve) { return balance >= amount + reserve; }
 export function spendableAfterGas(balance, reserve) { const v = balance - reserve; return v > 0n ? v : 0n; }
+/**
+ * Pool network fee (mirror of src/utils/money.ts poolNetworkFeeFor).
+ * Explicit per-note fee charged on top of the fixed denomination at pool
+ * entry; funds the hot wallet's payout gas so payouts always send the FULL
+ * denomination. Pool deposits ask for denomination + fee + tag; balance
+ * funded entries debit denomination + fee and sweep denomination + fee.
+ */
+export const DEFAULT_POOL_NETWORK_FEES = {
+  BTC: '0.00001',
+  ETH: '0.0001',
+  BNB: '0.0001',
+  SOL: '0.0005',
+  TRX: '0.3',
+  XRP: '0.001',
+  XMR: '0.0001',
+};
+export function defaultPoolNetworkFee(asset) {
+  const raw = DEFAULT_POOL_NETWORK_FEES[String(asset)] ?? '0';
+  try { const v = parseDecimalToBigInt(raw); return v > 0n ? v : 0n; } catch { return 0n; }
+}
+export function poolNetworkFeeFor(asset, envLike) {
+  const raw = envLike['POOL_NETWORK_FEE_' + asset] ?? envLike['POOL_NETWORK_FEE_DEFAULT'];
+  if (raw === undefined || String(raw).trim() === '') return defaultPoolNetworkFee(asset);
+  try { const v = parseDecimalToBigInt(String(raw)); return v > 0n ? v : 0n; } catch { return 0n; }
+}
+/**
+ * Usable tag slots for a direct pool deposit once the explicit network fee is
+ * reserved inside the capped tag window: candidates are
+ *   denomination + fee + k*step,  k = 1..slots,
+ * and the returned slot count guarantees fee + k*step < window (offset stays
+ * strictly inside [0, window) so the resolver's window check holds and the ask
+ * can never spill toward the next tier). Returns 0n when the configured fee
+ * leaves no room for at least one tagged slot.
+ */
+export function poolUsableTagSlots(denominations, asset, fee = 0n) {
+  const win = poolTagWindow(denominations);
+  const step = poolTagStep(asset);
+  if (win == null || step == null || step <= 0n) return 0n;
+  const feeBig = typeof fee === 'bigint' ? fee : (() => { try { return parseDecimalToBigInt(String(fee)); } catch { return 0n; } })();
+  if (feeBig < 0n) return 0n;
+  const usable = win - feeBig;
+  if (usable <= step) return 0n;
+  return (usable - step) / step;
+}
 
 /** Debit one exact denomination. Returns null when the pool would go negative. */
 /**

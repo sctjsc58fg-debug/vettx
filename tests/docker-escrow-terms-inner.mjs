@@ -25,10 +25,10 @@ async function freshCode(userId, secret) {
   await prisma.user.update({ where: { id: userId }, data: { totpLastStep: BigInt(step - 1) } });
   return totpCodeAt(secret, Math.floor(Date.now() / 1000));
 }
-async function enroll(userId, token) {
-  let r = await req('POST', '/api/auth/2fa/enroll', {}, token);
+async function enroll(userId, token, password) {
+  let r = await req('POST', '/api/auth/2fa/enroll', { password }, token);
   const secret = r.json?.data?.secret;
-  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)) }, token);
+  r = await req('POST', '/api/auth/2fa/confirm', { code: totpCodeAt(secret, Math.floor(Date.now() / 1000)), password }, token);
   if (r.status !== 200) throw new Error('totp enroll failed: ' + r.text);
   return secret;
 }
@@ -50,7 +50,7 @@ try {
   r = await req('POST', '/api/auth/login', { email: 'etseller' + suf + '@example.com', password: pw });
   const sellerToken2 = r.json?.data?.accessToken;
   check('login tokens after verification', !!buyerToken2 && !!sellerToken2, r.text);
-  const buyerSecret = await enroll(buyerId, buyerToken2);
+  const buyerSecret = await enroll(buyerId, buyerToken2, pw);
   // Buyer preregistered payout (clean Tron addr from a top-up intent)
   r = await req('POST', '/api/escrow/wallet/top-up-intent', { network: 'TRON', asset: 'TRX' }, buyerToken2);
   const cleanTron = r.json?.data?.depositAddress;

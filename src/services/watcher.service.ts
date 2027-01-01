@@ -2,6 +2,8 @@ import prisma from '../utils/prisma.js';
 import { env } from '../config/env.js';
 import { Network, AssetCode, Prisma, DepositStatus } from '@prisma/client';
 import { normalizeTxHash } from '../utils/txHash.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 
 /**
  * Deposit discovery. Detection is ONLY a hint: every candidate is enqueued as
@@ -54,6 +56,8 @@ export class DepositWatcher {
   private lastFullSweepAt = 0;
   private fullSweepActive = false;
   private scanning = false;
+  // Identity for the scan-leader lease (one leader per shard).
+  private readonly instanceId: string = (env.WATCHER_INSTANCE_ID || (hostname() + ':' + process.pid + ':' + randomUUID())).slice(0, 200);
 
   private async readCursor(key: string): Promise<number | null> {
     try { const r = await prisma.watcherCursor.findUnique({ where: { key } }); return r ? Number(r.cursor.toString()) : null; } catch { return this.lastBlock[key] ?? null; }
@@ -74,6 +78,86 @@ export class DepositWatcher {
     if (Date.now() - this.lastFullSweepAt < every) return false;
     this.lastFullSweepAt = Date.now();
     return true;
+  }
+
+  // ---- Scan sharding + single-leader lease + stale intent expiry ----
+
+  /** Number of address shards (1 = every address on this process). */
+  private shardCount(): number { return Math.max(1, env.DEPOSIT_SCAN_SHARD_COUNT); }
+  private shardIndex(): number { return env.DEPOSIT_SCAN_SHARD_INDEX % this.shardCount(); }
+
+  /**
+   * Stable address -> shard assignment: a pure function of (network, address),
+   * so every shard agrees on the partition with no coordination, and the union
+   * of all shards is exactly the watched set (no gaps, no overlaps) even as new
+   * addresses are added. Network is part of the key because SOL and
+   * SOLANA_DEVNET share derived addresses.
+   */
+  private isOwnShard(a: Pick<AddressRow, 'network' | 'address'>): boolean {
+    const n = this.shardCount();
+    if (n <= 1) return true;
+    const h = createHash('sha256').update(a.network + ':' + a.address).digest('hex').slice(0, 8);
+    return parseInt(h, 16) % n === this.shardIndex();
+  }
+
+  /**
+   * Per-shard cursor key. Each shard only looks for its own addresses, so it
+   * must keep its own cursor; sharing one would let shard A's block progress
+   * skip blocks that shard B's addresses still needed.
+   */
+  private cursorKeyFor(base: string): string {
+    const n = this.shardCount();
+    return n <= 1 ? base : base + ':shard' + this.shardIndex() + 'of' + n;
+  }
+
+  private leaderKey(): string {
+    const n = this.shardCount();
+    return n <= 1 ? 'deposit-scan' : 'deposit-scan:' + this.shardIndex() + '/' + n;
+  }
+
+  /**
+   * Become (or stay) the single scan leader for this shard. One lease row per
+   * shard: only the holder with an unexpired lease scans, so API/worker
+   * replicas never run duplicate scan ticks. The lease is renewed on every
+   * tick and expires WATCHER_LEADER_TTL_SEC after the last one, so a crashed
+   * leader is replaced automatically. DB errors fail closed (skip the tick)
+   * rather than risk duplicate scans.
+   */
+  async acquireLeadership(): Promise<boolean> {
+    if (!env.WATCHER_LEADER_ELECTION) return true;
+    const ttl = Math.max(30, env.WATCHER_LEADER_TTL_SEC);
+    try {
+      const rows = await prisma.$queryRaw<Array<{ holder: string }>>(Prisma.sql`
+        INSERT INTO "WatcherLeader" ("id", "holder", "expiresAt", "updatedAt")
+        VALUES (${this.leaderKey()}, ${this.instanceId}, NOW() + (${ttl} * INTERVAL '1 second'), NOW())
+        ON CONFLICT ("id") DO UPDATE
+          SET "holder" = EXCLUDED."holder", "expiresAt" = EXCLUDED."expiresAt", "updatedAt" = NOW()
+          WHERE "WatcherLeader"."expiresAt" < NOW() OR "WatcherLeader"."holder" = EXCLUDED."holder"
+        RETURNING "holder"`);
+      return rows.length > 0 && rows[0]?.holder === this.instanceId;
+    } catch { return false; }
+  }
+
+  /** Drop the lease on shutdown so another replica can take over immediately. */
+  async releaseLeadership(): Promise<void> {
+    try { await prisma.watcherLeader.deleteMany({ where: { id: this.leaderKey(), holder: this.instanceId } }); } catch { /* best effort */ }
+  }
+
+  /**
+   * Expire PENDING deposit intents whose payment window has passed, so stale
+   * intents (especially POOL ones, which hold a tag slot) are released on
+   * scan ticks even if the reconciler has not run yet. Idempotent; only
+   * PENDING rows are expired (CONFIRMING has a seen tx and is handled by the
+   * confirming sweep).
+   */
+  async expireStaleIntents(): Promise<number> {
+    try {
+      const r = await prisma.depositIntent.updateMany({
+        where: { status: DepositStatus.PENDING, expiresAt: { lt: new Date() } },
+        data: { status: DepositStatus.EXPIRED, failureReason: 'deposit window expired without a detected payment' },
+      });
+      return r.count;
+    } catch { return 0; }
   }
 
   /**
@@ -172,8 +256,15 @@ export class DepositWatcher {
   }
 
   private async findWatchedAddresses(where: Prisma.DepositAddressWhereInput): Promise<WatchedAddresses> {
-    if (this.fullSweepActive) return { rows: await this.findAllDepositAddresses(where, 1000), complete: true };
-    return { rows: await this.findHotDepositAddresses(where, 1000), complete: false };
+    // Shard the watched set after loading: this process only scans addresses
+    // assigned to its shard (all addresses when shard count is 1). The full
+    // sweep still loads every address so keyset paging is unaffected.
+    if (this.fullSweepActive) {
+      const rows = await this.findAllDepositAddresses(where, 1000);
+      return { rows: rows.filter((a) => this.isOwnShard(a)), complete: true };
+    }
+    const rows = await this.findHotDepositAddresses(where, 1000);
+    return { rows: rows.filter((a) => this.isOwnShard(a)), complete: false };
   }
 
   private async scanAddresses(
@@ -208,7 +299,7 @@ export class DepositWatcher {
     const head = parseInt(headRes?.result ?? '0x0', 16);
     const lag = Math.max(0, env.DEPOSIT_EVM_CONFIRMATION_LAG);
     const safeHead = Math.max(0, head - lag);
-    const cursorKey = complete ? key : key + ':alchemy-hot';
+    const cursorKey = this.cursorKeyFor(complete ? key : key + ':alchemy-hot');
     const saved = await this.readCursor(cursorKey);
     const fromBlock = Math.max(0, safeHead - env.DEPOSIT_SCAN_BLOCKS);
     const start = Math.max(fromBlock, saved ?? fromBlock);
@@ -296,7 +387,7 @@ export class DepositWatcher {
       const wanted = new Set(watched.rows.map((a) => a.address.toLowerCase()));
       const headRes = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] });
       const head = parseInt(headRes?.result ?? '0x0', 16);
-      const cursorKey = watched.complete ? key : key + ':hot';
+      const cursorKey = this.cursorKeyFor(watched.complete ? key : key + ':hot');
       const saved = await this.readCursor(cursorKey);
       const fromBlock = Math.max(0, head - env.DEPOSIT_SCAN_BLOCKS);
       const start = Math.max(fromBlock, saved ?? fromBlock);
@@ -344,8 +435,14 @@ export class DepositWatcher {
     if (env.CHAIN_PROVIDER !== 'real' || !env.DEPOSIT_POLL_ENABLED) return 0;
     if (this.scanning) return 0; // prevent overlapping timer ticks
     this.scanning = true;
-    this.fullSweepActive = this.fullSweepDue();
     try {
+      // Single leader per shard: if another replica holds the lease, skip this
+      // tick (that replica scans). The holder renews the lease on each tick.
+      if (!(await this.acquireLeadership())) return 0;
+      this.fullSweepActive = this.fullSweepDue();
+      // Expire stale PENDING intents before scanning so expired tags/slots are
+      // released even if the reconciler has not run yet.
+      let n = await this.expireStaleIntents();
       const evm: Array<[Network, AssetCode]> = [[Network.SEPOLIA, AssetCode.ETH], [Network.ETHEREUM, AssetCode.ETH], [Network.BSC, AssetCode.BNB]];
       const tasks: Array<() => Promise<number>> = [
         ...evm.map(([net, asset]) => () => this.scanEvm(net, asset)),
@@ -356,10 +453,9 @@ export class DepositWatcher {
         () => this.scanTron(),
       ];
       const results = await Promise.allSettled(tasks.map((t) => t()));
-      let n = 0;
       for (const r of results) if (r.status === 'fulfilled') n += r.value;
       // Process freshly enqueued scan transfers promptly, then re-drive CONFIRMING rows.
-      try { const { jobService } = await import('./job.service.js'); await jobService.drain(50); } catch {}
+      try { const { jobService } = await import('./job.service.js'); await jobService.drain(50, { lane: 'confirm' }); } catch {}
       try { n += await this.redriveConfirming(); } catch {}
       return n;
     } finally {

@@ -31,9 +31,16 @@ test('XRP verifier requires tesSUCCESS and credits only DeliveredAmount', () => 
   assert.match(chainSrc, /has no DeliveredAmount in metadata/);
   // the old fall-through to intended Amount must be gone
   assert.ok(!/DeliveredAmount\?\.value \?\? tx\.Amount/.test(chainSrc));
+  // JSON-RPC tx returns the outcome in result.meta (TransactionResult +
+  // delivered_amount); metaData is only a legacy fallback. Reading metaData
+  // alone refused every normal XRP deposit as result=unknown.
+  assert.match(chainSrc, /const meta = tx\.meta \?\? tx\.metaData \?\? \{\}/);
+  assert.match(chainSrc, /meta\.TransactionResult/);
+  assert.match(chainSrc, /meta\.DeliveredAmount \?\? meta\.delivered_amount/);
+  assert.ok(!/tx\.metaData\?\.TransactionResult/.test(chainSrc), 'must not read TransactionResult from metaData only');
   // partial payment: delivered < amount -> delivered is what gets credited
-  const tx = { metaData: { TransactionResult: 'tesSUCCESS', DeliveredAmount: '3000000' }, Amount: '10000000', Destination: 'rDest', Account: 'rSrc' };
-  const delivered = tx.metaData.DeliveredAmount;
+  const tx = { meta: { TransactionResult: 'tesSUCCESS', delivered_amount: '3000000' }, Amount: '10000000', Destination: 'rDest', Account: 'rSrc' };
+  const delivered = tx.meta.delivered_amount;
   assert.equal(typeof delivered, 'string'); // native XRP: drops string, no .value
   assert.equal(BigInt(delivered), 3000000n); // credited figure is 3 XRP, not 10
 });

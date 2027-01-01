@@ -1,8 +1,8 @@
 /**
  * Dedicated worker process (same build as API):
  *  /process role worker: node dist/worker.js
- * Consumes BullMQ queues (deposits / escrow-release / reconcile / pool) when Redis is
- * configured, polls the DB BackgroundJob table as a safety net, runs periodic
+ * Consumes BullMQ per-lane, per-chain queues (submit-<chain> / confirm-<chain>, plus
+ * *-general) when Redis is configured, polls the DB BackgroundJob table as a safety net, runs periodic
  * reconciliation (auto-release + stuck broadcasts + order expiry) and the deposit
  * watcher scan. All job execution goes through JobService's atomic DB claim, so
  * running extra workers is safe (no double-processing).
@@ -10,7 +10,7 @@
 import 'dotenv/config';
 import { env } from './config/env.js';
 import prisma from './utils/prisma.js';
-import { jobService, startBackgroundLoops, QUEUES, closeBullQueues } from './services/job.service.js';
+import { jobService, startBackgroundLoops, QUEUES, parseQueueName, closeBullQueues } from './services/job.service.js';
 import { depositWatcher } from './services/watcher.service.js';
 import { redisEnabled, closeRedis } from './utils/redis.js';
 
@@ -20,9 +20,13 @@ async function startBullWorkers(): Promise<unknown[]> {
   const RedisCtor = (await import('ioredis')).Redis;
   const workers: unknown[] = [];
   for (const q of QUEUES) {
+    const filter = parseQueueName(q);
+    if (!filter) continue;
     const connection = new RedisCtor(env.REDIS_URL as string, { maxRetriesPerRequest: null });
     connection.on('error', (e: Error) => console.error(`[worker:${q}] redis error:`, e.message));
-    const w = new Worker(q, async () => { await jobService.drain(20); }, { connection, concurrency: env.WORKER_CONCURRENCY });
+    // Each worker drains ONLY its own (lane, chain) queue: submit workers never
+    // wait behind chain-confirmation jobs, and a slow chain only delays itself.
+    const w = new Worker(q, async () => { await jobService.drain(20, filter); }, { connection, concurrency: env.WORKER_CONCURRENCY });
     w.on('failed', (_job: unknown, err: Error) => console.error(`[worker:${q}] job failed:`, err.message));
     workers.push(w);
   }
@@ -51,6 +55,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.log('[worker] shutting down:', signal);
     if (scanTimer) clearInterval(scanTimer);
+    await depositWatcher.releaseLeadership().catch(() => undefined);
     for (const w of workers) await (w as { close: () => Promise<void> }).close().catch(() => undefined);
     await closeBullQueues().catch(() => undefined);
     await closeRedis().catch(() => undefined);

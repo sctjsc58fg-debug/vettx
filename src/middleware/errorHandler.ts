@@ -31,6 +31,10 @@ export function errorHandler(
   // Expected domain errors
   if (error instanceof AppError) {
     if (error.statusCode >= 500) request.log.error(error);
+    const retryAfter = (error.details as { retryAfterSeconds?: unknown } | undefined)?.retryAfterSeconds;
+    if (error.statusCode === 429 && typeof retryAfter === 'number' && retryAfter > 0) {
+      reply.header('Retry-After', String(Math.ceil(retryAfter)));
+    }
     return send(reply, error.statusCode, error.code ?? 'APP_ERROR', error.message, error.details);
   }
 

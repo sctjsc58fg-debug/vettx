@@ -6,7 +6,7 @@
 import { Network, AssetCode } from '@prisma/client';
 import { env } from '../config/env.js';
 import { deriveRealAddress, isValidAddressForNetwork } from './address.js';
-import { signAndBroadcastRemote, SignerClientError } from './signerClient.js';
+import { authorizeSendRemote, signAndBroadcastRemote, SignerClientError, type SignerApprovalInput } from './signerClient.js';
 
 export interface SendArgs {
   userId?: string;
@@ -18,6 +18,13 @@ export interface SendArgs {
   fromIndex?: number;
   /** Required: stable idempotency key for the send. Retries MUST reuse it. */
   correlationId: string;
+  /**
+   * Optional out-of-band Ed25519 approval for sends above the signer's
+   * auto-approve threshold. Normally NOT supplied by the API: the approver
+   * script authorizes the send directly at the signer and the API's authorize
+   * call reuses that pre-approved token. Passed through only for tools/tests.
+   */
+  approval?: SignerApprovalInput;
 }
 
 const NATIVE: Partial<Record<Network, AssetCode[]>> = {
@@ -66,8 +73,26 @@ export async function sendFromUserWallet(args: SendArgs): Promise<string> {
   const correlationId = args.correlationId;
   if (!correlationId) throw new Error('sendFromUserWallet requires a stable correlationId');
   try {
+    // Two-step authorization: the signer independently checks the pending
+    // business record, per-send/daily caps and approval threshold, and issues
+    // a short-lived single-use token bound to this exact payload. Broadcast
+    // refuses to sign without consuming a valid token.
+    const authorization = await authorizeSendRemote({
+      correlationId,
+      fromUserId: userId,
+      network: args.network,
+      asset: args.asset,
+      amount: args.amount,
+      toAddress: args.toAddress,
+      fromIndex: args.fromIndex ?? 0,
+      ...(args.approval ? { approval: args.approval } : {}),
+    });
+    if (!authorization?.authorizationId) {
+      throw new SignerClientError('AUTHORIZATION_REQUIRED', 'Signer did not issue a transaction authorization');
+    }
     const result = await signAndBroadcastRemote({
       correlationId,
+      authorizationId: authorization.authorizationId,
       fromUserId: userId,
       network: args.network,
       asset: args.asset,
