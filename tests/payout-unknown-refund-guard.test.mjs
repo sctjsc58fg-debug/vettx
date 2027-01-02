@@ -85,8 +85,8 @@ test('proven-failed standalone payout restores the note and reverses its pool-sp
   assert.ok(body.includes('type: LedgerEntryType.ESCROW_REFUND'), 'credit-type entry (pool account balance restored)');
   assert.ok(body.includes('account: poolAccountName(cur.network, cur.asset, cur.denomination.toString())'), 'same pool account withdraw() debited');
   assert.ok(body.includes("counter: 'pool-payout:' + cur.id"), 'counter references the payout debit');
-  // Tallies restored as before.
-  assert.ok(body.includes('dailyWithdrawnUsd'), 'USD tally restored');
+  // Tallies restored through the single raw+USD helper.
+  assert.ok(body.includes('await restoreVelocity(tx, acct, cur.asset, cur.denomination.toString())'), 'raw + USD tally restored via helper');
   // The old tally-only branch must be gone from failPayout.
   const failBody = fnBody(pool, 'async failPayout(payoutId: any, reason: any)', 'async advanceMixedWithdrawal');
   assert.ok(!failBody.includes('dailyWithdrawn'), 'failPayout delegates refund to the helper');

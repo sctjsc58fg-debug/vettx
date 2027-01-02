@@ -114,6 +114,11 @@ const envSchema = z
     WATCHER_INSTANCE_ID: z.string().optional(), // defaults to hostname:pid:random
     DEPOSIT_EVM_BLOCK_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(4),
     DEPOSIT_SCAN_MAX_BLOCKS_PER_TICK: z.coerce.number().int().min(10).max(2000).default(200),
+    // Per-address transaction history pagination for account-based scanners
+    // (Solana signatures, XRP account_tx, TRON account txs, BTC Esplora txs).
+    // A busy pool/hot address exceeds one small page; paginate up to max pages.
+    DEPOSIT_SCAN_TX_PAGE_SIZE: z.coerce.number().int().min(1).max(1000).default(100),
+    DEPOSIT_SCAN_MAX_TX_PAGES: z.coerce.number().int().min(1).max(100).default(20),
     // --- Event-driven detection (webhook-primary; polling is the fallback) ---
     // EVM fallback path: 'alchemy' uses alchemy_getAssetTransfers per hot address
     // (one indexed query per watched address, no full-block walks). 'block' keeps
@@ -192,19 +197,21 @@ const envSchema = z
     SIGNER_TLS_CA_FILE: z.string().optional(),
     // Optional SNI/verification name override (e.g. signer when connecting by IP).
     SIGNER_TLS_SERVER_NAME: z.string().optional(),
+    // API/worker -> signer HTTP timeout. Broadcasting no longer waits for an
+    // on-chain confirmation, so this only needs to cover sign + submit (and
+    // slower paths such as XMR wallet-RPC transfer).
+    SIGNER_HTTP_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600000).default(60000),
     // Hard signer-side ceiling per broadcast (decimal string, same units as asset).
     // A caller with the shared token still cannot drain more than this per send.
     SIGNER_MAX_SEND_AMOUNT: z.string().regex(/^\d+(\.\d{1,18})?$/, { message: 'SIGNER_MAX_SEND_AMOUNT must be a positive decimal string' }).default('100000'),
     PAYMENT_DETAILS_ENC_KEY: z.string().min(32).optional(),
     WEBHOOK_SECRET: z.string().min(16).optional(),
     WEBHOOK_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),
-    CHAIN_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     BTC_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(3),
     ETH_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(12),
     TRON_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(19),
     SOL_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(32),
     BSC_CONFIRMATIONS: z.coerce.number().int().min(1).max(100).default(15),
-    DEPOSIT_MIN_DEFAULT: z.string().default('0'), // decimal string string, per-asset overrides via code map
     // Platform profit: 1% (100bps) by default, hard-capped at 2% (200bps). Charged once at
     // release (net of payout) and broadcast to PLATFORM_FEE_ADDRESSES_JSON wallet per network.
     ESCROW_FEE_BPS: z.coerce.number().int().min(100).max(200).default(100),
@@ -212,7 +219,6 @@ const envSchema = z
     FIAT_EXPIRY_MINUTES: z.coerce.number().int().min(5).max(10080).default(1440),
     CHAIN_PROVIDER: z.literal('real').default('real'),
     SEPOLIA_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
-    SEPOLIA_CHAIN_ID: z.coerce.number().int().default(11155111),
     ETH_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     BSC_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     TRON_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
@@ -235,12 +241,10 @@ const envSchema = z
     XRP_WS_URL: z.string().refine((v)=>v===''||(()=>{const u=new URL(v);return u.protocol==='ws:'||u.protocol==='wss:'})(),{message:'XRP_WS_URL must use ws:// or wss://'}).optional(),
     XMR_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
     XMR_WALLET_RPC_URL: z.string().refine((v)=>v===''||(()=>{try{new URL(v);return true}catch{return false}})(),{message:'Invalid url'}).optional(),
-    HOT_WALLET_LIMIT: z.string().default('0'), // decimal-string max hot balance per network/asset guard (0=unlimited)
     // Hardcoded platform profit wallet(s), JSON map network->native address, e.g.
     // {"SEPOLIA":"0x...","BITCOIN":"tb1...","SOLANA_DEVNET":"..."}. REQUIRED (per network in
     // use) whenever a fee is charged; release fails closed before claim if missing/invalid.
     PLATFORM_FEE_ADDRESSES_JSON: z.string().optional(),
-    AUTO_RELEASE_DEFAULT: z.string().optional().transform((v) => v === 'true'), // default OFF: auto-release only when explicitly opted in (compose default false)
     EMAIL_VERIFICATION_REQUIRED: z.string().optional().transform((v) => v !== 'false'),
     // Custodial fixed-denomination pool (mixer) is a BUILTIN feature: always enabled,
     // not feature-flagged. (MIXER_ENABLED env is ignored/removed.)
@@ -303,7 +307,6 @@ const envSchema = z
     POOL_NETWORK_FEE_XMR: z.string().regex(/^\d+(\.\d{1,18})?$/).optional(),
     DEPOSIT_CONFIRMING_TIMEOUT_MINUTES: z.coerce.number().int().min(60).max(10080).default(1440), // CONFIRMING -> FAILED floor; per-network timeouts in config/networks.ts always win when longer
     RECONCILE_STUCK_MINUTES: z.coerce.number().int().min(60).max(10080).default(1440), // was 5: longer than any chain confirmation window (see networks.ts per-network timeouts)
-    AUTO_RELEASE_INTERVAL_SEC: z.coerce.number().int().min(5).max(600).default(30),
     // --- Redis / multi-instance (discussion store, rate-limit store, BullMQ transport) ---
     REDIS_URL: z.string().refine((v) => !v || /^rediss?:\/\//.test(v), { message: 'REDIS_URL must start with redis:// or rediss://' }).optional(),
     DISCUSSION_STORE: z.enum(['memory', 'redis']).optional(), // default: redis when REDIS_URL set, else memory
@@ -315,6 +318,9 @@ const envSchema = z
     // exhausted). Without it the row stays PROCESSING forever and its dedupe
     // key blocks every later enqueue of the same work (stalled deposits/payouts).
     JOB_PROCESSING_LEASE_MINUTES: z.coerce.number().int().min(1).max(1440).default(10),
+    // Terminal (DONE/DEAD) BackgroundJob rows older than this are purged by
+    // the reconciler leader so the queue table stays bounded. 0 disables.
+    JOB_RETENTION_DAYS: z.coerce.number().int().min(0).max(3650).default(30),
     WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(5),
     // --- Fee caps (signer enforces; 0 = disabled) ---
     EVM_MAX_FEE_GWEI: z.coerce.number().min(0).max(100000).default(0),

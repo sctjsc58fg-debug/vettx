@@ -23,11 +23,13 @@ try {
     Invoke-ComposeDown
     & docker @compose up -d --build api worker signer tron-stub solana-stub
     if ($LASTEXITCODE -ne 0) { throw 'docker compose up failed' }
-    $cid = (& docker @compose ps -q api | Select-Object -First 1).Trim()
-    if (-not $cid) { throw 'api container not found' }
-    $dbLine = (& docker inspect $cid --format '{{range .Config.Env}}{{println .}}{{end}}' | Where-Object { $_ -like 'DATABASE_URL=*' } | Select-Object -First 1)
-    if (-not $dbLine) { throw 'DATABASE_URL not found on api container' }
-    $dbUrl = $dbLine.Substring('DATABASE_URL='.Length)
+    # The fixture seeds a SignerBroadcast row, so it needs the admin role from
+    # .env.soltest: the API container's own role cannot write signer tables.
+    $kv = @{}
+    Get-Content .env.soltest | ForEach-Object { if ($_ -match '^\s*([A-Za-z0-9_]+)\s*=(.*)$') { $kv[$matches[1]] = $matches[2].Trim() } }
+    $pgUser = if ($kv['POSTGRES_USER']) { $kv['POSTGRES_USER'] } else { 'marketplace' }
+    $pgDb = if ($kv['POSTGRES_DB']) { $kv['POSTGRES_DB'] } else { 'p2p_marketplace' }
+    $dbUrl = "postgresql://${pgUser}:$($kv['POSTGRES_PASSWORD'])@db:5432/${pgDb}?schema=public"
     $network = $project + '_default'
     # api depends_on signer: service_started only; wait until the signer is actually listening.
     $signerReady = $false

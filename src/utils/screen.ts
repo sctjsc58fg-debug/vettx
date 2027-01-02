@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
 import { Network } from '@prisma/client';
 import { env } from '../config/env.js';
 import { ValidationError } from './errors.js';
+import { normalizeTronAddress } from './encoding.js';
 
 /**
  * Optional address blocklist. Addresses are compared in CANONICAL form per
@@ -17,27 +17,11 @@ import { ValidationError } from './errors.js';
  * addresses.
  */
 const EVM_NETWORKS = new Set<Network>([Network.SEPOLIA, Network.ETHEREUM, Network.BSC]);
-const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-function base58Encode(bytes: Buffer): string {
-  let zeros = 0; while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
-  let n = bytes.length ? BigInt('0x' + bytes.toString('hex')) : 0n;
-  let out = '';
-  while (n > 0n) { out = B58_ALPHABET[Number(n % 58n)] + out; n /= 58n; }
-  return B58_ALPHABET.charAt(0).repeat(zeros) + out;
-}
-function tronBase58Check(payload: Buffer): string {
-  const c1 = createHash('sha256').update(payload).digest();
-  const c2 = createHash('sha256').update(c1).digest();
-  return base58Encode(Buffer.concat([payload, c2.subarray(0, 4)]));
-}
 function canonicalTronAddress(input: string): string {
   const a = input.trim();
-  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return a;
-  const hex = a.replace(/^0x/i, '');
-  if (/^[0-9a-fA-F]{42}$/.test(hex)) return tronBase58Check(Buffer.from(hex.toLowerCase(), 'hex'));
-  if (/^[0-9a-fA-F]{40}$/.test(hex)) return tronBase58Check(Buffer.concat([Buffer.from([0x41]), Buffer.from(hex.toLowerCase(), 'hex')]));
-  return a.toLowerCase();
+  const normalized = normalizeTronAddress(a);
+  if (normalized !== a) return normalized;
+  return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a) ? a : a.toLowerCase();
 }
 /** Canonical comparison form for blocklist screening (see header). */
 export function canonicalAddressForScreen(network: Network, address: string): string {
@@ -46,10 +30,27 @@ export function canonicalAddressForScreen(network: Network, address: string): st
   if (network === Network.TRON) return canonicalTronAddress(a);
   return a.toLowerCase();
 }
+// Parse/canonicalise ADDRESS_BLOCKLIST lazily once per network and only when
+// the raw env value changes (env is process-wide in practice).
+let blocklistRawCache: string | undefined;
+const blocklistCache = new Map<Network, Set<string>>();
+function blockedAddresses(network: Network): Set<string> {
+  const raw = env.ADDRESS_BLOCKLIST ?? '';
+  if (raw !== blocklistRawCache) {
+    blocklistRawCache = raw;
+    blocklistCache.clear();
+  }
+  let set = blocklistCache.get(network);
+  if (!set) {
+    set = new Set(raw.split(',').map((s) => s.trim()).filter(Boolean).map((s) => canonicalAddressForScreen(network, s)));
+    blocklistCache.set(network, set);
+  }
+  return set;
+}
 export function screenAddress(network: Network, address: string | undefined | null): void {
   if (!address) return;
-  const blocked = env.ADDRESS_BLOCKLIST.split(',').map((s) => s.trim()).filter(Boolean).map((s) => canonicalAddressForScreen(network, s));
-  if (blocked.includes(canonicalAddressForScreen(network, address))) {
+  const blocked = blockedAddresses(network);
+  if (blocked.size && blocked.has(canonicalAddressForScreen(network, address))) {
     throw new ValidationError('Address is on the operator blocklist for ' + network);
   }
 }

@@ -15,103 +15,31 @@ const ECPair = ECPairFactory(secp);
 import { Network, AssetCode } from '@prisma/client';
 import { parseDecimalToBigInt } from '../utils/money.js';
 import { p2wpkhAddress, type DerivedKeys } from '../utils/address.js';
+import { normalizeTronAddress } from '../utils/encoding.js';
+import { NETWORK_ASSETS, SOLANA_GENESIS_HASHES, explicitRpcUrlFor, rpcProvidersForNetwork, type RpcEnv } from '../utils/chainMeta.js';
 
 /**
  * Normalise any Tron address form (base58 T..., 41-hex, bare 20-byte hex)
- * to canonical base58check. The signer process cannot import
- * chain.service (it pulls the API env), so the conversion lives here:
- * hex -> base58check via double-sha256 checksum over the 21-byte payload.
+ * to canonical base58check. Pure helper (utils/encoding.ts has no Prisma/env
+ * dependency), so the signer stays independent of the API process. The
+ * historical local name is kept as an alias for signer callers.
  */
-export function normalizeTronAddressLocal(addr: string): string {
-  const a = String(addr ?? '').trim();
-  if (!a) return a;
-  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return a;
-  const hex = a.replace(/^0x/i, '');
-  const payload = /^[0-9a-fA-F]{42}$/.test(hex) ? Buffer.from(hex.toLowerCase(), 'hex')
-    : /^[0-9a-fA-F]{40}$/.test(hex) ? Buffer.concat([Buffer.from([0x41]), Buffer.from(hex.toLowerCase(), 'hex')])
-    : null;
-  if (!payload) return a;
-  const c1 = createHash('sha256').update(payload).digest();
-  const c2 = createHash('sha256').update(c1).digest();
-  try { return bs58.encode(Buffer.concat([payload, c2.subarray(0, 4)])); } catch { return a; }
-}
+export const normalizeTronAddressLocal = normalizeTronAddress;
 
 // --- Dual-provider RPC rotation (Alchemy <-> QuickNode), signer side ---
 // The signer cannot import config/env (it parses the full API env), so the
-// rotation pool is rebuilt here from process.env with the same semantics as
-// src/config/networks.ts.rpcProvidersFor: ALCHEMY_API_KEY slug URLs,
-// QUICKNODE_RPC_URL_<CHAIN> endpoints, and a pinned explicit *_RPC_URL join
-// the rotation; round-robin advances per broadcast and a 429/outage cools a
-// provider down so the other answers. Broadcasts are signed ONCE per attempt
-// (onSigned persists the hash before submit) — failover only retries when the
-// failure happened BEFORE signing/submit, never re-sends a signed tx.
+// shared pure rotation inputs in utils/chainMeta.ts are evaluated against
+// process.env with the same semantics as networks.ts.rpcProvidersFor:
+// ALCHEMY_API_KEY slug URLs, QUICKNODE_RPC_URL_<CHAIN> endpoints and a pinned
+// explicit *_RPC_URL join the rotation; round-robin advances per broadcast and
+// a 429/outage cools a provider down so the other answers. Broadcasts are
+// signed ONCE per attempt (onSigned persists the hash before submit) — failover
+// only retries when the failure happened BEFORE signing/submit, never re-sends
+// a signed tx.
 const signerRpcRotation = new Map<Network, number>();
 const signerRpcCooldown = new Map<string, number>();
-const SIGNER_RPC_SLUGS: Partial<Record<Network, string>> = {
-  [Network.SEPOLIA]: 'eth-sepolia',
-  [Network.ETHEREUM]: 'eth-mainnet',
-  [Network.BSC]: 'bnb-mainnet',
-  [Network.SOLANA]: 'solana-mainnet',
-  [Network.SOLANA_DEVNET]: 'solana-devnet',
-};
-const SIGNER_PUBLIC_DEFAULT_HOSTS = new Set([
-  'ethereum-rpc.publicnode.com', 'bsc-rpc.publicnode.com',
-  'api.mainnet-beta.solana.com', 'api.devnet.solana.com', 's1.ripple.com',
-]);
-function signerAlchemyRpcUrl(n: Network): string | undefined {
-  const key = (process.env.ALCHEMY_API_KEY || '').trim();
-  const slug = SIGNER_RPC_SLUGS[n];
-  if (!key || !slug) return undefined;
-  return 'https://' + slug + '.g.alchemy.com/v2/' + encodeURIComponent(key);
-}
-function signerQuickNodeRpcUrl(n: Network): string | undefined {
-  const field = ({
-    [Network.ETHEREUM]: 'QUICKNODE_RPC_URL_ETHEREUM',
-    [Network.SEPOLIA]: 'QUICKNODE_RPC_URL_SEPOLIA',
-    [Network.BSC]: 'QUICKNODE_RPC_URL_BSC',
-    [Network.SOLANA]: 'QUICKNODE_RPC_URL_SOLANA',
-    [Network.SOLANA_DEVNET]: 'QUICKNODE_RPC_URL_SOLANA_DEVNET',
-  } as Partial<Record<Network, string>>)[n];
-  if (!field) return undefined;
-  const v = (process.env[field] || '').trim();
-  return v || undefined;
-}
-function signerIsPublicDefault(url: string | undefined): boolean {
-  if (!url) return true;
-  try { return SIGNER_PUBLIC_DEFAULT_HOSTS.has(new URL(url).hostname.toLowerCase()); } catch { return true; }
-}
 function signerRpcProviders(n: Network): Array<{ provider: string; url: string }> {
-  const explicit = ({
-    [Network.SEPOLIA]: process.env.SEPOLIA_RPC_URL,
-    [Network.ETHEREUM]: process.env.ETH_RPC_URL,
-    [Network.BSC]: process.env.BSC_RPC_URL,
-    [Network.TRON]: process.env.TRON_RPC_URL,
-    [Network.BITCOIN]: process.env.BTC_RPC_URL,
-    [Network.SOLANA]: process.env.SOLANA_RPC_URL || undefined,
-    [Network.SOLANA_DEVNET]: process.env.SOLANA_DEVNET_RPC_URL || 'https://api.devnet.solana.com',
-    [Network.XRP]: process.env.XRP_RPC_URL,
-    [Network.MONERO]: process.env.XMR_RPC_URL,
-  } as Partial<Record<Network, string | undefined>>)[n];
-  const out: Array<{ provider: string; url: string }> = [];
-  const add = (provider: string, url: string | undefined) => {
-    const u = (url ?? '').trim();
-    if (u && !out.some((p) => p.url === u)) out.push({ provider, url: u });
-  };
-  add('alchemy', signerAlchemyRpcUrl(n));
-  add('quicknode', signerQuickNodeRpcUrl(n));
-  const mode = (process.env.RPC_PROVIDER_MODE || 'auto').trim().toLowerCase();
-  if (explicit && !signerIsPublicDefault(explicit)) {
-    const h = (() => { try { return new URL(explicit).hostname.toLowerCase(); } catch { return ''; } })();
-    const prov = h.includes('alchemy') ? 'alchemy' : h.includes('quiknode') ? 'quicknode' : 'explicit';
-    if (mode === 'auto' || mode === prov) add(prov, explicit);
-  }
-  const filtered = mode === 'alchemy' ? out.filter((p) => p.provider === 'alchemy')
-    : mode === 'quicknode' ? out.filter((p) => p.provider === 'quicknode')
-    : mode === 'explicit' ? out.filter((p) => p.provider === 'explicit')
-    : out;
-  if (filtered.length && filtered !== out) { out.length = 0; out.push(...filtered); }
-  if (!out.length && explicit && signerIsPublicDefault(explicit)) add('public', explicit);
-  return out;
+  return rpcProvidersForNetwork(n, process.env as unknown as RpcEnv);
 }
 function signerRpcCooldownSec(kind: string): number {
   const raw = kind === 'rate-limit' ? process.env.RPC_RATE_LIMIT_COOLDOWN_SEC : process.env.RPC_FAILURE_COOLDOWN_SEC;
@@ -142,22 +70,10 @@ function signerIsRateLimit(e: unknown): boolean {
 function rpcUrlFor(n: Network): string | undefined {
   const rotating = signerNextRpc(n);
   if (rotating) return rotating;
-  const map: Partial<Record<Network, string | undefined>> = {
-    [Network.SEPOLIA]: process.env.SEPOLIA_RPC_URL,
-    [Network.ETHEREUM]: process.env.ETH_RPC_URL,
-    [Network.BSC]: process.env.BSC_RPC_URL,
-    [Network.TRON]: process.env.TRON_RPC_URL,
-    [Network.BITCOIN]: process.env.BTC_RPC_URL,
-    // No cross-network fallback: SOLANA_DEVNET must never silently use the
-    // mainnet URL (or vice versa) -- that is the shared-RPC double credit.
-    // An unset URL fails closed in solNativeSend's genesis pin below.
-    [Network.SOLANA]: process.env.SOLANA_RPC_URL || undefined,
-    // Separate devnet RPC (never the mainnet URL); genesis-pinned in solNativeSend.
-    [Network.SOLANA_DEVNET]: process.env.SOLANA_DEVNET_RPC_URL || 'https://api.devnet.solana.com',
-    [Network.XRP]: process.env.XRP_RPC_URL,
-    [Network.MONERO]: process.env.XMR_RPC_URL,
-  };
-  return map[n] || undefined;
+  // Same explicit resolution as the API: no cross-network Solana fallback
+  // (SOLANA_DEVNET has its own devnet default, never the mainnet URL); an
+  // unset URL fails closed in solNativeSend's genesis pin below.
+  return explicitRpcUrlFor(n, process.env as unknown as RpcEnv) || undefined;
 }
 
 
@@ -256,7 +172,6 @@ async function evmNativeSendVia(rpc: string, args: {
   }
   gas = gas + (gas * bufferPct) / 100n;
   const txParams: Record<string, unknown> = { to: to as Address, value, gas };
-  let estimated = false;
   try {
     const fees = await pub.estimateFeesPerGas({ type: 'eip1559' });
     if (maxFeeWei > 0n && fees.maxFeePerGas > maxFeeWei) {
@@ -267,7 +182,6 @@ async function evmNativeSendVia(rpc: string, args: {
     }
     txParams.maxFeePerGas = fees.maxFeePerGas;
     txParams.maxPriorityFeePerGas = fees.maxPriorityFeePerGas;
-    estimated = true;
   } catch (e: any) {
     if (e?.code === 'FEE_TOO_HIGH') throw e;
     // Legacy fallback (e.g. BSC): gasPrice estimation + cap.
@@ -282,7 +196,6 @@ async function evmNativeSendVia(rpc: string, args: {
       // No fee estimate available: fall through to wallet defaults (node-side estimate).
     }
   }
-  void estimated;
   // viem's walletClient.signTransaction signs locally and does NOT fetch a
   // nonce (only chainId). Without an explicit nonce every send from an address
   // is signed with nonce 0, so anything after its first tx is rejected as a
@@ -303,19 +216,13 @@ async function evmNativeSendVia(rpc: string, args: {
   const serialized = await wallet.signTransaction(txParams as never);
   const signedHash = keccak256(serialized);
   await args.onSigned?.(signedHash);
-  const hash = await wallet.sendRawTransaction({ serializedTransaction: serialized });
-  const receipt = await pub.waitForTransactionReceipt({ hash });
-  if (receipt.status !== 'success') {
-    throw Object.assign(new Error('EVM tx reverted: ' + hash), { code: 'BROADCAST_FAILED' });
-  }
-  return hash;
+  // Broadcast only: never hold the per-address sender queue while waiting for
+  // an on-chain receipt. The signed hash was persisted above and broadcast
+  // state is reconciled asynchronously by the worker.
+  return await wallet.sendRawTransaction({ serializedTransaction: serialized });
 }
 
-// Genesis-hash cluster identity (mirrors config/networks.ts SOLANA_GENESIS_HASHES).
-const SOLANA_GENESIS_HASHES: Partial<Record<Network, string>> = {
-  [Network.SOLANA]: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
-  [Network.SOLANA_DEVNET]: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
-};
+// Genesis-hash cluster identity comes from utils/chainMeta.ts (shared with the API).
 
 export async function solNativeSend(args: {
   keypair: Keypair;
@@ -342,17 +249,15 @@ export async function solNativeSend(args: {
     }),
   );
   tx.feePayer = args.keypair.publicKey;
-  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
+  const { blockhash } = await conn.getLatestBlockhash('confirmed');
   tx.recentBlockhash = blockhash;
   tx.sign(args.keypair);
   if (!tx.signature) throw Object.assign(new Error('Solana signing produced no signature'), { code: 'BROADCAST_FAILED' });
   await args.onSigned?.(bs58.encode(tx.signature));
-  const sig = await conn.sendRawTransaction(tx.serialize());
-  const conf = await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed');
-  if (conf.value.err) {
-    throw Object.assign(new Error('Solana tx failed: ' + JSON.stringify(conf.value.err)), { code: 'BROADCAST_FAILED' });
-  }
-  return sig;
+  // Broadcast only: do not block the per-address sender queue on Solana
+  // confirmation. The signature was persisted pre-broadcast and confirmation
+  // is verified asynchronously by the reconciler.
+  return await conn.sendRawTransaction(tx.serialize());
 }
 
 export async function xrpSend(args: {
@@ -382,7 +287,10 @@ export async function xrpSend(args: {
     const signed = xrpSignPayment(wallet, prepared as never);
     if (signed.hash) await args.onSigned?.(String(signed.hash));
     const submitted = await client.submit(signed.tx_blob);
-    const hash = String((submitted as any).result?.hash ?? '');
+    // xrpl.js submit() returns { result: { tx_json: { hash, ... }, ... } } --
+    // there is no result.hash (SubmitResponse in xrpl's own types). Fall back
+    // to the hash computed at signing time, which is the same tx hash.
+    const hash = String((submitted as any).result?.tx_json?.hash ?? (submitted as any).result?.hash ?? signed.hash ?? '');
     if (!hash) throw Object.assign(new Error('XRP submit returned no hash'), { code: 'BROADCAST_FAILED' });
     return hash;
   } finally {
@@ -577,18 +485,7 @@ export async function xmrWalletSend(args: { to: string; amount: string; accountI
 
 /** Native asset pairs only. */
 export function isNativePair(network: Network, asset: AssetCode): boolean {
-  const map: Partial<Record<Network, AssetCode[]>> = {
-    [Network.SEPOLIA]: [AssetCode.ETH],
-    [Network.ETHEREUM]: [AssetCode.ETH],
-    [Network.BSC]: [AssetCode.BNB],
-    [Network.BITCOIN]: [AssetCode.BTC],
-    [Network.SOLANA]: [AssetCode.SOL],
-    [Network.SOLANA_DEVNET]: [AssetCode.SOL],
-    [Network.XRP]: [AssetCode.XRP],
-    [Network.TRON]: [AssetCode.TRX],
-    [Network.MONERO]: [AssetCode.XMR],
-  };
-  return (map[network] ?? []).includes(asset);
+  return (NETWORK_ASSETS[network] ?? []).includes(asset);
 }
 
 export async function signAndBroadcast(args: {

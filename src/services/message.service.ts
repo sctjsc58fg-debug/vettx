@@ -2,6 +2,7 @@ import { Prisma, Role } from '@prisma/client';
 import prisma from '../utils/prisma.js';
 import { NotFoundError, ForbiddenError, ValidationError } from '../utils/errors.js';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
+import { auditLog } from '../utils/audit.js';
 import type { CreateConversationInput, SendMessageInput } from '../validators/message.js';
 
 const participantSelect = {
@@ -10,7 +11,27 @@ const participantSelect = {
 } satisfies Prisma.ConversationInclude;
 
 type Actor = { id: string; role: Role };
-function isStaff(actor: Actor): boolean { return actor.role === Role.ADMIN || actor.role === Role.MODERATOR; }
+
+/**
+ * Return the id of an OPEN dispute on an order between the conversation's two
+ * participants (scoped to the conversation's listing when it has one), or null
+ * when the conversation is not disputed. Moderators may read private
+ * conversations ONLY when this returns an order id.
+ */
+async function disputedOrderId(conversation: { userAId: string; userBId: string; listingId: string | null }): Promise<string | null> {
+  const order = await prisma.order.findFirst({
+    where: {
+      ...(conversation.listingId ? { listingId: conversation.listingId } : {}),
+      OR: [
+        { buyerId: conversation.userAId, sellerId: conversation.userBId },
+        { buyerId: conversation.userBId, sellerId: conversation.userAId },
+      ],
+      disputes: { some: { status: 'OPEN' } },
+    },
+    select: { id: true },
+  });
+  return order?.id ?? null;
+}
 
 export class MessageService {
   async createConversation(actor: Actor, input: CreateConversationInput) {
@@ -76,8 +97,36 @@ export class MessageService {
     });
     if (!conversation) throw new NotFoundError('Conversation not found');
     const isParticipant = conversation.userAId === actor.id || conversation.userBId === actor.id;
-    if (!isParticipant && !isStaff(actor)) throw new ForbiddenError('Access denied');
-    return conversation;
+    if (isParticipant) return conversation;
+    // Non-participant staff reads are privileged and ALWAYS audited.
+    //  - ADMIN: may read any conversation at any time.
+    //  - MODERATOR (staff): may read ONLY conversations tied to an OPEN dispute.
+    if (actor.role === Role.ADMIN) {
+      await auditLog(prisma, {
+        actorId: actor.id,
+        actorRole: actor.role,
+        action: 'ADMIN_CONVERSATION_READ',
+        entityType: 'Conversation',
+        entityId: conversation.id,
+        details: { listingId: conversation.listingId, participantIds: [conversation.userAId, conversation.userBId] },
+      });
+      return conversation;
+    }
+    if (actor.role === Role.MODERATOR) {
+      const orderId = await disputedOrderId(conversation);
+      if (!orderId) throw new ForbiddenError('Moderators may only read conversations that are disputed');
+      await auditLog(prisma, {
+        actorId: actor.id,
+        actorRole: actor.role,
+        action: 'MODERATOR_CONVERSATION_READ',
+        entityType: 'Conversation',
+        entityId: conversation.id,
+        orderId,
+        details: { listingId: conversation.listingId, participantIds: [conversation.userAId, conversation.userBId], disputeOrderId: orderId },
+      });
+      return conversation;
+    }
+    throw new ForbiddenError('Access denied');
   }
 
   async getMessages(conversationId: string, actor: Actor, page: number, limit: number) {
@@ -96,7 +145,12 @@ export class MessageService {
   }
 
   async markAsRead(conversationId: string, actor: Actor) {
-    await this.getConversation(conversationId, actor);
+    // Only participants may mutate read state; staff reads are read-only.
+    const conversation = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { id: true, userAId: true, userBId: true } });
+    if (!conversation) throw new NotFoundError('Conversation not found');
+    if (conversation.userAId !== actor.id && conversation.userBId !== actor.id) {
+      throw new ForbiddenError('Only participants can mark this conversation as read');
+    }
     await prisma.message.updateMany({
       where: { conversationId, senderId: { not: actor.id }, isRead: false },
       data: { isRead: true, readAt: new Date() },

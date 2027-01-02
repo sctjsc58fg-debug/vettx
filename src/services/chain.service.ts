@@ -11,7 +11,8 @@ function canonicalEvmAddress(value: unknown): string | undefined {
 }
 import { sepolia, mainnet, bsc } from 'viem/chains';
 import { Network, AssetCode } from '@prisma/client';
-import { createHash } from 'node:crypto';
+import { normalizeTronAddress } from '../utils/encoding.js';
+export { base58Encode as tronBase58Encode, normalizeTronAddress } from '../utils/encoding.js';
 import { rpcUrlFor, rpcProvidersRotating, advanceRpcRotation, noteRpcSuccessForUrl, noteRpcRateLimited, noteRpcFailureForUrl, isRpcRateLimitError, SOLANA_GENESIS_HASHES, solanaRpcUrlsCollide } from '../config/networks.js';
 
 /** One Tron full-node HTTP call (REST path, NOT JSON-RPC). */
@@ -46,9 +47,18 @@ import { normalizeTxHash, canonicalTxHashFromChain } from '../utils/txHash.js';
  * wagmi/viem in the browser is only for UX (wallet connect / sending to the
  * deposit address) — crediting happens exclusively after this service verifies.
  */
-export interface TxOutput { toAddress: string; amount: string; }
+export interface TxOutput { toAddress: string; amount: string; /** Original chain output position (vout index for BTC, transfer position for account chains) before address filtering. */ index?: number; }
 export interface TxInput { fromAddress: string; amount: string; }
-export interface VerifiedTx { /** Canonical txHash from the chain response (normalised per utils/txHash.ts) — the ONLY form ledger keys / intent.txHash may use. */ txHash: string; receivedAmount: string; confirmations: number; toAddress: string; asset: AssetCode; fromAddress?: string; reorged?: boolean; outputs?: TxOutput[]; inputs?: TxInput[]; }
+export interface VerifiedTx { /** Canonical txHash from the chain response (normalised per utils/txHash.ts) — the ONLY form ledger keys / intent.txHash may use. */ txHash: string; receivedAmount: string; confirmations: number; toAddress: string; asset: AssetCode; fromAddress?: string; reorged?: boolean; outputs?: TxOutput[]; inputs?: TxInput[]; /** On-chain timestamp (block/ledger time) of the verified tx. Used to reject old transactions being replayed/claimed by newer deposit intents. Undefined when the chain response carries no time (never guessed). */ txTimestamp?: Date; }
+/** Parse a chain timestamp (seconds, milliseconds or ripple epoch) into a Date; undefined when missing/invalid. */
+function parseChainTime(v: unknown, rippleEpoch = false): Date | undefined {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const unix = rippleEpoch ? n + 946684800 : n;
+  const ms = unix > 1e11 ? unix : unix * 1000;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
 /** Sum of outputs paying `toAddress` (exact address match, case-insensitive). 0n if none / no outputs parsed. */
 /**
  * Inputs spending FROM `address` in a verified tx (BTC change spends).
@@ -103,8 +113,9 @@ export function btcInputsFromEsploraTx(tx: any): TxInput[] {
 }
 export function btcOutputsFromEsploraTx(tx: any, expectedToAddress?: string): { receivedAmount: string; toAddress: string; outputs: TxOutput[]; inputs: TxInput[] } {
   const outputs: TxOutput[] = (tx.vout ?? [])
-    .filter((v: any) => v?.scriptpubkey_address)
-    .map((v: any) => ({ toAddress: String(v.scriptpubkey_address), amount: scaleDown(BigInt(v.value ?? 0), 8) }));
+    .map((v: any, i: number) => ({ v, i }))
+    .filter(({ v }: { v: any; i: number }) => v?.scriptpubkey_address)
+    .map(({ v, i }: { v: any; i: number }) => ({ toAddress: String(v.scriptpubkey_address), amount: scaleDown(BigInt(v.value ?? 0), 8), index: i }));
   const inputs = btcInputsFromEsploraTx(tx);
   if (expectedToAddress) {
     const target = expectedToAddress.toLowerCase();
@@ -142,42 +153,13 @@ export function solanaTransfersFromParsedTx(tx: any): { outputs: TxOutput[]; inp
       try { lamports = BigInt(info.lamports ?? 0); } catch { continue; }
       if (lamports <= 0n || !destination) continue;
       const amount = scaleDown(lamports, 9);
-      outputs.push({ toAddress: destination, amount });
+      outputs.push({ toAddress: destination, amount, index: outputs.length });
       if (source) inputs.push({ fromAddress: source, amount });
     }
   };
   visit(tx?.transaction?.message?.instructions ?? []);
   for (const g of tx?.meta?.innerInstructions ?? []) visit(g?.instructions ?? []);
   return { outputs, inputs };
-}
-const TRON_B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-/** Base58-encode raw bytes (Tron hex 0x41||addr -> T...), checksum NOT included. */
-export function tronBase58Encode(bytes: Buffer): string {
-  let zeros = 0; while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
-  let n = bytes.length ? BigInt('0x' + bytes.toString('hex')) : 0n;
-  let out = '';
-  while (n > 0n) { out = TRON_B58_ALPHABET[Number(n % 58n)] + out; n /= 58n; }
-  return TRON_B58_ALPHABET.charAt(0).repeat(zeros) + out;
-}
-/** Base58Check payload (21-byte 0x41||hash) -> T... address, with 4-byte checksum. */
-function tronBase58Check(payload: Buffer): string {
-  const c1 = createHash('sha256').update(payload).digest();
-  const c2 = createHash('sha256').update(c1).digest();
-  return tronBase58Encode(Buffer.concat([payload, c2.subarray(0, 4)]));
-}
-/**
- * Normalize a Tron address in any form the node returns (41-prefixed hex,
- * bare 20-byte hex, or already base58 T...) to canonical base58check.
- * This makes hex<->base58 comparisons exact before any credit decision.
- */
-export function normalizeTronAddress(addr: string): string {
-  const a = String(addr ?? '').trim();
-  if (!a) return '';
-  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return a;
-  const hex = a.replace(/^0x/i, '');
-  if (/^[0-9a-fA-F]{42}$/.test(hex)) return tronBase58Check(Buffer.from(hex.toLowerCase(), 'hex'));
-  if (/^[0-9a-fA-F]{40}$/.test(hex)) return tronBase58Check(Buffer.concat([Buffer.from([0x41]), Buffer.from(hex.toLowerCase(), 'hex')]));
-  return a;
 }
 /**
  * Pure Tron (gettransactionbyid) transfer parsing, unit-testable without RPC.
@@ -201,7 +183,7 @@ export function tronTransfersFromTx(tx: any): { outputs: TxOutput[]; inputs: TxI
     const toAddress = normalizeTronAddress(String(value.to_address ?? ''));
     if (!toAddress) continue;
     const amount = scaleDown(sun, 6);
-    outputs.push({ toAddress, amount });
+    outputs.push({ toAddress, amount, index: outputs.length });
     const fromAddress = normalizeTronAddress(String(value.owner_address ?? ''));
     if (fromAddress) inputs.push({ fromAddress, amount });
   }
@@ -264,15 +246,15 @@ export class ChainService {
     // (e.g. BTC Esplora `/tx/<txid>#1` must never resolve-and-split keys).
     const canonicalTxHash = normalizeTxHash(network, txHash);
     txHash = canonicalTxHash;
-    if (network === Network.SEPOLIA || network === Network.ETHEREUM || network === Network.BSC) return this.verifyEvm(network, txHash, expectedAsset);
+    if (network === Network.SEPOLIA || network === Network.ETHEREUM || network === Network.BSC) return this.verifyEvm(network, txHash, expectedAsset, expectedToAddress);
     if (network === Network.SOLANA || network === Network.SOLANA_DEVNET) return this.verifySolana(network, txHash, expectedToAddress);
     if (network === Network.BITCOIN) return this.verifyBtc(txHash, expectedToAddress);
-    if (network === Network.XRP) return this.verifyXrp(txHash);
-    if (network === Network.MONERO) return this.verifyXmr(txHash);
+    if (network === Network.XRP) return this.verifyXrp(txHash, expectedToAddress);
+    if (network === Network.MONERO) return this.verifyXmr(txHash, expectedToAddress);
     if (network === Network.TRON) return this.verifyTron(txHash, expectedToAddress);
     throw new Error('Unsupported network for verification: ' + network);
   }
-  private async verifyEvm(network: Network, txHash: string, expectedAsset?: AssetCode): Promise<VerifiedTx> {
+  private async verifyEvm(network: Network, txHash: string, expectedAsset?: AssetCode, expectedToAddress?: string): Promise<VerifiedTx> {
     const nativeAsset = network === Network.BSC ? AssetCode.BNB : AssetCode.ETH;
     if (expectedAsset && expectedAsset !== nativeAsset) throw new Error('Only native EVM asset ' + nativeAsset + ' is supported on ' + network);
     const chain = network === Network.SEPOLIA ? sepolia : network === Network.BSC ? bsc : mainnet;
@@ -287,7 +269,7 @@ export class ChainService {
     let lastErr: any;
     for (const p of providers) {
       try {
-        const v = await this.verifyEvmVia(p.url, network, chain, txHash, nativeAsset);
+        const v = await this.verifyEvmVia(p.url, network, chain, txHash, nativeAsset, expectedToAddress);
         noteRpcSuccessForUrl(network, p.url);
         return v;
       } catch (e: any) {
@@ -300,7 +282,7 @@ export class ChainService {
     }
     throw lastErr instanceof RpcOutageError ? lastErr : new RpcOutageError('All EVM RPC providers failed for ' + network + ': ' + String(lastErr?.message ?? lastErr).slice(0, 200));
   }
-  private async verifyEvmVia(rpc: string, network: Network, chain: any, txHash: string, nativeAsset: AssetCode): Promise<VerifiedTx> {
+  private async verifyEvmVia(rpc: string, network: Network, chain: any, txHash: string, nativeAsset: AssetCode, expectedToAddress?: string): Promise<VerifiedTx> {
     const client = createPublicClient({ chain, transport: http(rpc) });
     const actualChainId = await client.getChainId();
     if (actualChainId !== chain.id) throw new Error('Configured RPC chain ID mismatch for ' + network + ': expected ' + chain.id + ', received ' + actualChainId);
@@ -311,6 +293,9 @@ export class ChainService {
     if (!tx) throw new Error('EVM tx not found');
     let latest: bigint; try { latest = await client.getBlockNumber(); } catch (e: any) { throw new RpcOutageError('getBlockNumber failed: ' + String(e?.message ?? e).slice(0, 200)); }
     const confirms = Number(latest - receipt.blockNumber + 1n);
+    // Block timestamp is the on-chain time of this tx (bounds old-payment replay).
+    let txTimestamp: Date | undefined;
+    try { const blk: any = await client.getBlock({ blockNumber: receipt.blockNumber }); txTimestamp = parseChainTime(blk?.timestamp); } catch { txTimestamp = undefined; }
     if (!tx.to || tx.value <= 0n) throw new Error('EVM transaction must be a successful native-coin transfer to an address');
     // Return canonical checksummed addresses: downstream owner/address lookups
     // compare against checksummed DepositAddress rows, while raw RPC hex is
@@ -318,7 +303,13 @@ export class ChainService {
     const toAddress = canonicalEvmAddress(tx.to);
     if (!toAddress) throw new Error('EVM transaction has no valid recipient address');
     const fromAddress = canonicalEvmAddress(tx.from);
-    return { txHash: canonicalTxHashFromChain(network, tx.hash, txHash), receivedAmount: scaleDown(tx.value, 18), confirmations: confirms, toAddress, asset: nativeAsset, fromAddress };
+    const amount = scaleDown(tx.value, 18);
+    const outputs: TxOutput[] = [{ toAddress, amount, index: 0 }];
+    const inputs: TxInput[] = fromAddress ? [{ fromAddress, amount }] : [];
+    if (expectedToAddress && (toAddress.toLowerCase() !== expectedToAddress.toLowerCase() || netToAddress({ txHash, receivedAmount: amount, confirmations: confirms, toAddress, asset: nativeAsset, outputs, inputs }, expectedToAddress) <= 0n)) {
+      throw new Error('EVM tx has no transfer paying expected deposit address ' + expectedToAddress + ' (not found)');
+    }
+    return { txHash: canonicalTxHashFromChain(network, tx.hash, txHash), receivedAmount: amount, confirmations: confirms, toAddress, asset: nativeAsset, outputs, inputs, txTimestamp, fromAddress };
   }
   private async verifySolana(network: Network, txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     // Dual-provider failover across Alchemy / QuickNode (rotated start).
@@ -355,6 +346,7 @@ export class ChainService {
     const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getTransaction', params: [txHash, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }] });
     const tx = res?.result; if (!tx) throw new Error('Solana tx not found');
     const canonicalTxHash = canonicalTxHashFromChain(network, tx.transaction?.signatures?.[0], txHash);
+    const txTimestamp = parseChainTime(tx.blockTime);
     // A failed tx (insufficient lamports, program error, ...) still carries
     // its instructions in the message, so presence of a transfer ix proves
     // nothing. meta.err != null means no balance changes landed: refuse.
@@ -373,11 +365,11 @@ export class ChainService {
     if (expectedToAddress) {
       const expected = expectedToAddress.toLowerCase();
       const paid = outputs.filter((o) => o.toAddress.toLowerCase() === expected).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
-      if (paid <= 0n) throw new Error('Solana tx has no transfer paying expected deposit address ' + expectedToAddress);
       const spent = inputs.filter((i) => i.fromAddress.toLowerCase() === expected).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
+      if (paid - spent <= 0n) throw new Error('Solana tx has no transfer paying expected deposit address ' + expectedToAddress + ' (not found)');
       const first = outputs.find((o) => o.toAddress.toLowerCase() === expected);
       // paid/spent are 18-decimal-scaled (parseDecimalBigIntLocal), so scale back at 18.
-      return { txHash: canonicalTxHash, receivedAmount: scaleDown(paid - spent, 18), confirmations: confirms, toAddress: first?.toAddress ?? expectedToAddress, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+      return { txHash: canonicalTxHash, receivedAmount: scaleDown(paid - spent, 18), confirmations: confirms, toAddress: first?.toAddress ?? expectedToAddress, asset: AssetCode.SOL, outputs, inputs, txTimestamp, fromAddress: inputs[0]?.fromAddress };
     }
     // No expected address (legacy claim path): toAddress stays the FIRST
     // destination for owner lookup, but receivedAmount is NO LONGER the
@@ -387,7 +379,7 @@ export class ChainService {
     const to = outputs[0]!.toAddress;
     const paidFirst = outputs.filter((o) => o.toAddress.toLowerCase() === to.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
     const spentFirst = inputs.filter((i) => i.fromAddress.toLowerCase() === to.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
-    return { txHash: canonicalTxHash, receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: confirms, toAddress: to, asset: AssetCode.SOL, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+    return { txHash: canonicalTxHash, receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: confirms, toAddress: to, asset: AssetCode.SOL, outputs, inputs, txTimestamp, fromAddress: inputs[0]?.fromAddress };
   }
   private async verifyBtc(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = (process.env.BTC_RPC_URL || rpcUrlFor(Network.BITCOIN) || '').replace(/\/$/, '') || undefined;
@@ -408,29 +400,32 @@ export class ChainService {
       if (!Number.isFinite(tip)) throw new RpcOutageError('Esplora tip height unparseable');
       const confirms = tx.status?.confirmed && tip ? tip - Number(tx.status.block_height) + 1 : 0;
       const parsed = btcOutputsFromEsploraTx(tx, expectedToAddress);
-      if (expectedToAddress && parsed.receivedAmount === '0') throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress);
-      return { txHash: canonicalTxHashFromChain(Network.BITCOIN, tx.txid, txHash), receivedAmount: parsed.receivedAmount, confirmations: confirms, toAddress: parsed.toAddress, asset: AssetCode.BTC, outputs: parsed.outputs, inputs: parsed.inputs };
+      if (expectedToAddress && parseDecimalBigIntLocal(parsed.receivedAmount) <= 0n) throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress + ' (not found)');
+      const txTimestamp = parseChainTime(tx.status?.block_time);
+      return { txHash: canonicalTxHashFromChain(Network.BITCOIN, tx.txid, txHash), receivedAmount: parsed.receivedAmount, confirmations: confirms, toAddress: parsed.toAddress, asset: AssetCode.BTC, outputs: parsed.outputs, inputs: parsed.inputs, txTimestamp };
     }
     if (rpc) {
       const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getrawtransaction', params: [txHash, true] });
       const tx = res?.result; if (!tx) throw new Error('BTC tx not found via Core RPC');
       const chain = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getblockchaininfo', params: [] });
       const tip = Number(chain?.result?.blocks ?? 0); const height = Number(tx.blockheight ?? 0);
+      let txTimestamp: Date | undefined = parseChainTime(tx.time ?? tx.blocktime);
+      if (!txTimestamp && tx.blockhash) { try { const blk: any = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getblock', params: [tx.blockhash, 1] }); txTimestamp = parseChainTime(blk?.result?.time); } catch { txTimestamp = undefined; } }
       // Core RPC amounts are BTC decimals; parse every output, then credit only the
       // sum paying the expected deposit address when one is supplied.
-      const outputs: TxOutput[] = (tx.vout ?? []).filter((v: any) => v?.scriptPubKey?.address).map((v: any) => ({ toAddress: String(v.scriptPubKey.address), amount: String(v.value ?? 0) }));
+      const outputs: TxOutput[] = (tx.vout ?? []).map((v: any, i: number) => ({ v, i })).filter(({ v }: any) => v?.scriptPubKey?.address).map(({ v, i }: any) => ({ toAddress: String(v.scriptPubKey.address), amount: String(v.value ?? 0), index: i }));
       // Core RPC: vin[].prevout may be absent without txindex; fetch prevouts
       // when available so change-spends net out exactly like the Esplora path.
       const inputs: TxInput[] = (tx.vin ?? []).filter((v: any) => v?.prevout?.scriptPubKey?.address).map((v: any) => ({ fromAddress: String(v.prevout.scriptPubKey.address), amount: String(v.prevout.value ?? 0) }));
       const all = outputs.reduce((acc: bigint, o: TxOutput) => acc + parseDecimalBigIntLocal(o.amount), 0n);
       const received = expectedToAddress ? scaleDown(netToAddress({ txHash, receivedAmount: '0', confirmations: 0, toAddress: '', asset: AssetCode.BTC, outputs, inputs }, expectedToAddress), 18) : scaleDown(all, 18);
-      if (expectedToAddress && received === '0') throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress);
+      if (expectedToAddress && parseDecimalBigIntLocal(received) <= 0n) throw new Error('BTC tx has no output paying expected deposit address ' + expectedToAddress + ' (not found)');
       const first = expectedToAddress ? outputs.find((o) => o.toAddress.toLowerCase() === expectedToAddress.toLowerCase()) : outputs[0];
-      return { txHash: canonicalTxHashFromChain(Network.BITCOIN, tx.txid, txHash), receivedAmount: received, confirmations: height > 0 ? tip - height + 1 : 0, toAddress: first?.toAddress ?? '', asset: AssetCode.BTC, outputs, inputs };
+      return { txHash: canonicalTxHashFromChain(Network.BITCOIN, tx.txid, txHash), receivedAmount: received, confirmations: height > 0 ? tip - height + 1 : 0, toAddress: first?.toAddress ?? '', asset: AssetCode.BTC, outputs, inputs, txTimestamp };
     }
     throw new Error('BTC RPC not configured');
   }
-  private async verifyXrp(txHash: string): Promise<VerifiedTx> {
+  private async verifyXrp(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = rpcUrlFor(Network.XRP) ?? 'https://s.altnet.rippletest.net:51234';
     const res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'tx', params: [{ transaction: txHash, binary: false }] });
     const tx = res?.result; if (!tx || tx.validated === false) throw new Error('XRP tx not found/unvalidated');
@@ -463,9 +458,18 @@ export class ChainService {
     }
     const drops = BigInt(typeof delivered === 'object' ? String(delivered.value ?? '0') : String(delivered));
     if (drops <= 0n) throw new Error('XRP tx delivered zero drops; refusing to credit');
-    return { txHash: canonicalTxHashFromChain(Network.XRP, tx.hash, txHash), receivedAmount: scaleDown(drops, 6), confirmations: confirms, toAddress: String(tx.Destination ?? ''), asset: AssetCode.XRP, fromAddress: String(tx.Account ?? '') };
+    const toAddress = String(tx.Destination ?? '');
+    const amount = scaleDown(drops, 6);
+    const outputs: TxOutput[] = [{ toAddress, amount, index: 0 }];
+    const fromAddress = String(tx.Account ?? '');
+    const inputs: TxInput[] = fromAddress ? [{ fromAddress, amount }] : [];
+    if (expectedToAddress && (toAddress.toLowerCase() !== expectedToAddress.toLowerCase() || netToAddress({ txHash, receivedAmount: amount, confirmations: confirms, toAddress, asset: AssetCode.XRP, outputs, inputs }, expectedToAddress) <= 0n)) {
+      throw new Error('XRP tx has no transfer paying expected deposit address ' + expectedToAddress + ' (not found)');
+    }
+    const txTimestamp = parseChainTime(tx.date, true);
+    return { txHash: canonicalTxHashFromChain(Network.XRP, tx.hash, txHash), receivedAmount: amount, confirmations: confirms, toAddress, asset: AssetCode.XRP, fromAddress, outputs, inputs, txTimestamp };
   }
-  private async verifyXmr(txHash: string): Promise<VerifiedTx> {
+  private async verifyXmr(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     // Reliable XMR verification MUST go through our own wallet RPC: only the wallet
     // can decrypt the received amount + subaddress for a txid. The daemon RPC
     // (get_tx_info) exposes neither recipient nor amount, so it is NOT used.
@@ -475,19 +479,143 @@ export class ChainService {
     const transfers: any[] = parsed?.result?.transfers ?? [];
     const incoming = transfers.filter((t) => t?.type === 'in');
     if (!incoming.length) throw new Error('XMR tx not found in wallet (no incoming transfer for txid)');
-    const t = incoming[0];
-    if (t.double_spend_seen) throw new Error('XMR transfer double-spend seen; refusing to credit');
+    if (incoming.some((x: any) => x?.double_spend_seen)) throw new Error('XMR transfer double-spend seen; refusing to credit');
+    const outputs: TxOutput[] = incoming.map((x: any, idx: number) => ({ toAddress: String(x.address ?? ''), amount: scaleDown(BigInt(x.amount ?? 0), 12), index: idx }));
+    const t = expectedToAddress ? (incoming.find((x: any) => String(x.address ?? '').toLowerCase() === expectedToAddress.toLowerCase()) ?? incoming[0]) : incoming[0];
     // Amounts are atomic units (1e12). Confirmations come from the wallet transfer record.
     const confirms = Number(t.confirmations ?? 0);
+    const toAddress = String(t.address ?? '');
+    const expectedNet = expectedToAddress ? netToAddress({ txHash, receivedAmount: '0', confirmations: confirms, toAddress: expectedToAddress, asset: AssetCode.XMR, outputs }, expectedToAddress) : 0n;
+    if (expectedToAddress && expectedNet <= 0n) throw new Error('XMR tx has no transfer paying expected deposit address ' + expectedToAddress + ' (not found)');
+    const tsRaw = t.timestamp ?? incoming.find((x: any) => Number(x?.timestamp ?? 0) > 0)?.timestamp;
+    const txTimestamp = parseChainTime(tsRaw);
     return {
+      txTimestamp,
       txHash: canonicalTxHashFromChain(Network.MONERO, t.txid ?? t.txHash, txHash),
-      receivedAmount: scaleDown(BigInt(t.amount ?? 0), 12),
+      receivedAmount: expectedToAddress ? scaleDown(expectedNet, 18) : outputs[0]!.amount,
       confirmations: confirms,
-      toAddress: String(t.address ?? ''),
+      toAddress: expectedToAddress ? (outputs.find((o) => o.toAddress.toLowerCase() === expectedToAddress.toLowerCase())?.toAddress ?? toAddress) : toAddress,
       asset: AssetCode.XMR,
-      outputs: [{ toAddress: String(t.address ?? ''), amount: scaleDown(BigInt(t.amount ?? 0), 12) }],
+      outputs,
     };
   }
+  /**
+   * Current on-chain native balance of an address as a decimal string in
+   * asset units (18-scale parseable). FAIL CLOSED: RPC outages/errors throw
+   * rather than reporting a fabricated balance. Used before locking escrow
+   * from a ledger balance so coins that are not actually at the seller's
+   * deposit address can never be locked.
+   */
+  async getAddressBalance(network: Network, asset: AssetCode, address: string, derivationIndex?: number): Promise<string> {
+    if (network === Network.SEPOLIA || network === Network.ETHEREUM || network === Network.BSC) {
+      const nativeAsset = network === Network.BSC ? AssetCode.BNB : AssetCode.ETH;
+      if (asset !== nativeAsset) throw new Error('Only native EVM asset ' + nativeAsset + ' is supported on ' + network);
+      const chain = network === Network.SEPOLIA ? sepolia : network === Network.BSC ? bsc : mainnet;
+      let account: Address;
+      try { account = getAddress(address.toLowerCase() as Address); } catch { throw new Error('Invalid EVM address for balance check'); }
+      const providers = rpcProvidersRotating(network);
+      advanceRpcRotation(network);
+      if (!providers.length) throw new Error('RPC URL not configured for ' + network);
+      let lastErr: any;
+      for (const p of providers) {
+        try {
+          const client = createPublicClient({ chain, transport: http(p.url) });
+          const balance = await client.getBalance({ address: account });
+          noteRpcSuccessForUrl(network, p.url);
+          return scaleDown(balance, 18);
+        } catch (e: any) {
+          lastErr = e;
+          if (isRpcRateLimitError(e)) noteRpcRateLimited(network, p.url); else noteRpcFailureForUrl(network, p.url);
+          if (!(isRpcRateLimitError(e) || e?.code === 'RPC_ERROR' || e?.name === 'HttpRequestError' || e?.name === 'TimeoutError')) throw e;
+        }
+      }
+      throw new RpcOutageError('All EVM RPC providers failed for ' + network + ': ' + String(lastErr?.message ?? lastErr).slice(0, 200));
+    }
+    if (network === Network.SOLANA || network === Network.SOLANA_DEVNET) {
+      if (asset !== AssetCode.SOL) throw new Error('Only native SOL balance is supported on ' + network);
+      if (solanaRpcUrlsCollide()) throw new Error('SOLANA_RPC_URL and SOLANA_DEVNET_RPC_URL must differ; refusing Solana balance check (shared RPC conflates networks)');
+      if (network === Network.SOLANA_DEVNET && !env.SOLANA_DEVNET_ENABLED) throw new Error('SOLANA_DEVNET balance check disabled (SOLANA_DEVNET_ENABLED=false)');
+      const providers = rpcProvidersRotating(network);
+      advanceRpcRotation(network);
+      if (!providers.length) throw new Error('Solana RPC not configured for ' + network);
+      let lastErr: any;
+      for (const p of providers) {
+        try {
+          await assertSolanaCluster(p.url, network);
+          const res = await fetchJson(p.url, { jsonrpc: '2.0', id: 1, method: 'getBalance', params: [address] });
+          if (res?.error) throw new RpcOutageError('Solana getBalance error: ' + String(res.error?.message ?? JSON.stringify(res.error)).slice(0, 200));
+          const lamports = BigInt(res?.result?.value ?? 0);
+          noteRpcSuccessForUrl(network, p.url);
+          return scaleDown(lamports, 9);
+        } catch (e: any) {
+          lastErr = e;
+          if (isRpcRateLimitError(e)) noteRpcRateLimited(network, p.url); else noteRpcFailureForUrl(network, p.url);
+          if (!(isRpcRateLimitError(e) || e?.code === 'RPC_ERROR' || e?.name === 'TypeError' || e?.name === 'TimeoutError')) throw e;
+        }
+      }
+      throw lastErr instanceof RpcOutageError ? lastErr : new RpcOutageError('All Solana RPC providers failed for ' + network + ': ' + String(lastErr?.message ?? lastErr).slice(0, 200));
+    }
+    if (network === Network.BITCOIN) {
+      if (asset !== AssetCode.BTC) throw new Error('Only native BTC balance is supported on ' + network);
+      const rpc = (process.env.BTC_RPC_URL || rpcUrlFor(Network.BITCOIN) || '').replace(/\/$/, '') || undefined;
+      const esploraBase = ((process.env.ESPLORA_API_URL || rpc || '').replace(/\/$/, '').replace(/\/tx$/, ''));
+      if (esploraBase && (process.env.ESPLORA_API_URL || env.ESPLORA_API_URL || rpc?.includes('/tx'))) {
+        let r: Response;
+        try { r = await fetch(esploraBase + '/address/' + encodeURIComponent(address), { signal: AbortSignal.timeout(20_000) }); }
+        catch (e: any) { throw new RpcOutageError('Esplora address fetch failed: ' + String(e?.message ?? e).slice(0, 200)); }
+        if (!r.ok) throw new RpcOutageError('Esplora address HTTP ' + r.status);
+        const data: any = await r.json();
+        const cs = data?.chain_stats ?? {};
+        const sats = BigInt(cs.funded_txo_sum ?? 0) - BigInt(cs.spent_txo_sum ?? 0);
+        return scaleDown(sats > 0n ? sats : 0n, 8);
+      }
+      throw new Error('BTC Esplora API not configured for address balance check');
+    }
+    if (network === Network.XRP) {
+      if (asset !== AssetCode.XRP) throw new Error('Only native XRP balance is supported on ' + network);
+      const rpc = rpcUrlFor(Network.XRP) ?? 'https://s.altnet.rippletest.net:51234';
+      let res: any;
+      try { res = await fetchJson(rpc, { jsonrpc: '2.0', id: 1, method: 'account_info', params: [{ account: address, ledger_index: 'validated' }] }); }
+      catch (e: any) { throw e instanceof RpcOutageError ? e : new RpcOutageError('XRP account_info failed: ' + String(e?.message ?? e).slice(0, 200)); }
+      const errMsg = String(res?.result?.error ?? res?.error ?? '');
+      if (errMsg === 'actNotFound') return '0';
+      if (errMsg) throw new Error('XRP account_info failed: ' + errMsg);
+      const drops = BigInt(String(res?.result?.account_data?.Balance ?? '0'));
+      if (drops < 0n) throw new Error('XRP account_info returned a negative balance');
+      return scaleDown(drops, 6);
+    }
+    if (network === Network.MONERO) {
+      if (asset !== AssetCode.XMR) throw new Error('Only native XMR balance is supported on ' + network);
+      const walletRpc = (process.env.XMR_WALLET_RPC_URL || env.XMR_WALLET_RPC_URL || '').replace(/\/$/, '');
+      if (!walletRpc) throw new Error('XMR balance check requires XMR_WALLET_RPC_URL');
+      const params: any = { account_index: 0 };
+      if (derivationIndex != null) params.address_indices = [derivationIndex];
+      let parsed: any;
+      try { parsed = await fetchJson(walletRpc, { jsonrpc: '2.0', id: 1, method: 'get_balance', params }); }
+      catch (e: any) { throw e instanceof RpcOutageError ? e : new RpcOutageError('XMR wallet-RPC get_balance failed: ' + String(e?.message ?? e).slice(0, 200)); }
+      if (parsed?.error) throw new Error('XMR wallet-RPC get_balance failed: ' + String(parsed.error?.message ?? JSON.stringify(parsed.error)).slice(0, 200));
+      const r = parsed?.result ?? {};
+      let atomic = r.balance;
+      if (derivationIndex != null && Array.isArray(r.per_subaddress)) {
+        const sub = r.per_subaddress.find((s: any) => Number(s.address_index) === derivationIndex);
+        if (sub) atomic = sub.balance;
+      }
+      return scaleDown(BigInt(atomic ?? 0), 12);
+    }
+    if (network === Network.TRON) {
+      if (asset !== AssetCode.TRX) throw new Error('Only native TRX balance is supported on ' + network);
+      const rpc = (rpcUrlFor(Network.TRON) ?? '').replace(/\/+$/, '');
+      if (!rpc) throw new Error('TRON RPC not configured');
+      const r = await tronPost(rpc, '/wallet/getaccount', { address: normalizeTronAddress(address), visible: true });
+      // Real nodes return the account object at the top level (balance in sun);
+      // unactivated accounts return {} (balance 0). Some fixtures wrap in result.
+      const raw = r?.balance ?? r?.result?.balance ?? 0;
+      const sun = BigInt(raw);
+      return scaleDown(sun > 0n ? sun : 0n, 6);
+    }
+    throw new Error('Unsupported network for balance check: ' + network);
+  }
+
   private async verifyTron(txHash: string, expectedToAddress?: string): Promise<VerifiedTx> {
     const rpc = (rpcUrlFor(Network.TRON) ?? '').replace(/\/+$/, ''); if (!rpc) throw new Error('TRON RPC not configured');
     // Tron full nodes expose a REST HTTP API (/wallet/*), NOT JSON-RPC:
@@ -527,16 +655,19 @@ export class ChainService {
     // exactly like the BTC/Solana verifiers. Non-TransferContract (mixed
     // TRC-20) txs fail closed inside the parser.
     const canonicalTxHash = canonicalTxHashFromChain(Network.TRON, tx.txID, txHash);
+    // TRON timestamps are milliseconds since epoch on info (blockTimeStamp) or raw_data.timestamp.
+    const tronTsRaw = Number(info?.blockTimeStamp ?? tx?.raw_data?.timestamp ?? info?.blockTime ?? tx?.blockTime ?? 0);
+    const txTimestamp = Number.isFinite(tronTsRaw) && tronTsRaw > 0 ? new Date(tronTsRaw > 1e11 ? tronTsRaw : tronTsRaw * 1000) : undefined;
     const { outputs, inputs } = tronTransfersFromTx(tx);
     if (!outputs.length) throw new Error('No TRX TransferContract in tx (TRC-20/other contracts unsupported)');
     if (expectedToAddress) {
       const expected = normalizeTronAddress(expectedToAddress);
       const paid = outputs.filter((o) => o.toAddress.toLowerCase() === expected.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
-      if (paid <= 0n) throw new Error('TRON tx has no transfer paying expected deposit address ' + expectedToAddress);
       const spent = inputs.filter((i) => i.fromAddress.toLowerCase() === expected.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
+      if (paid - spent <= 0n) throw new Error('TRON tx has no transfer paying expected deposit address ' + expectedToAddress + ' (not found)');
       const first = outputs.find((o) => o.toAddress.toLowerCase() === expected.toLowerCase());
       // paid/spent are 18-decimal-scaled (parseDecimalBigIntLocal), so scale back at 18.
-      return { txHash: canonicalTxHash, receivedAmount: scaleDown(paid - spent, 18), confirmations: tip, toAddress: first?.toAddress ?? expected, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+      return { txHash: canonicalTxHash, receivedAmount: scaleDown(paid - spent, 18), confirmations: tip, toAddress: first?.toAddress ?? expected, asset: AssetCode.TRX, outputs, inputs, txTimestamp, fromAddress: inputs[0]?.fromAddress };
     }
     // No expected address (legacy claim path): toAddress stays the FIRST
     // destination for owner lookup, but receivedAmount is NO LONGER the
@@ -546,7 +677,7 @@ export class ChainService {
     const to = outputs[0]!.toAddress;
     const paidFirst = outputs.filter((o) => o.toAddress.toLowerCase() === to.toLowerCase()).reduce((acc, o) => acc + parseDecimalBigIntLocal(o.amount), 0n);
     const spentFirst = inputs.filter((i) => i.fromAddress.toLowerCase() === to.toLowerCase()).reduce((acc, i) => acc + parseDecimalBigIntLocal(i.amount), 0n);
-    return { txHash: canonicalTxHash, receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: tip, toAddress: to, asset: AssetCode.TRX, outputs, inputs, fromAddress: inputs[0]?.fromAddress };
+    return { txHash: canonicalTxHash, receivedAmount: scaleDown(paidFirst - spentFirst, 18), confirmations: tip, toAddress: to, asset: AssetCode.TRX, outputs, inputs, txTimestamp, fromAddress: inputs[0]?.fromAddress };
   }
 }
 export const chainService = new ChainService();

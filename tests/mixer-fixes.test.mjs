@@ -1,14 +1,12 @@
 // Mixer fixes: distinct-user epoch minimum, privacy-mode helpers, XMR exemption.
 import {test} from 'node:test'; import assert from 'node:assert/strict';
-import {isPrivacyExempt, distinctUsers, epochAnonymityReady, privacyDelaySec, amountTierIndex} from '../src/utils/poolMath.mjs';
+import {isPrivacyExempt, distinctUsers, privacyDelaySec, amountTierIndex} from '../src/utils/poolMath.mjs';
 
-test('epoch of 2 must be 2 DISTINCT users, not 2 parts from one user',()=>{
+test('distinct-user helper counts each user once',()=>{
   assert.equal(distinctUsers(['alice','alice']),1);
   assert.equal(distinctUsers(['alice','bob']),2);
-  assert.equal(epochAnonymityReady(['alice','alice'],2),false);
-  assert.equal(epochAnonymityReady(['alice','bob','alice'],2),true);
-  assert.equal(epochAnonymityReady([],2),false);
-  assert.equal(epochAnonymityReady(['alice'],1),true);
+  assert.equal(distinctUsers([]),0);
+  assert.equal(distinctUsers(['alice']),1);
 });
 test('Monero is privacy-exempt (already private by design); others are not',()=>{
   assert.equal(isPrivacyExempt('MONERO','XMR'),true);

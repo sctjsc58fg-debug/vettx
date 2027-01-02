@@ -39,8 +39,12 @@ test('lockout service is durable, atomic and time-bounded', () => {
   assert.ok(lockout.includes('pruneStale'), 'stale rows can be pruned');
 });
 
-test('login enforces per-account lockout keyed by canonical email', () => {
-  assert.ok(auth.includes("const lockoutKey = input.email.trim().toLowerCase();"), 'email canonicalized for the key');
+test('login enforces per-account lockout keyed by canonical email + requesting client', () => {
+  assert.ok(auth.includes("const accountKey = input.email.trim().toLowerCase();"), 'email canonicalized for the key');
+  assert.ok(auth.includes("const lockoutKey = loginLockoutKey(accountKey, input.clientIp ?? input.clientKey);"), 'key scoped to account + client (IP)');
+  assert.ok(lockout.includes('export function loginLockoutKey'), 'client-scoped key helper exported');
+  assert.ok(lockout.includes("base + '|client:' + client"), 'client identity part of the lockout key');
+  assert.ok(src('src/controllers/auth.controller.ts').includes('clientIp: request.ip'), 'controller passes the requesting client IP');
   assert.ok(auth.includes("await accountLockout.assertNotLocked('login', lockoutKey);"), 'checked before password verify');
   assert.ok(auth.includes("const state = await accountLockout.recordFailure('login', lockoutKey);"), 'bad password counted');
   assert.ok(auth.includes("if (state.lockedUntil) throw accountLockout.lockedError('login', state.lockedUntil);"), 'threshold throws lockout');

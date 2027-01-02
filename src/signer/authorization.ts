@@ -14,13 +14,13 @@
  * reserves the daily spend before any signing/broadcast.
  */
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
-import { PrismaClient, Prisma, Network, AssetCode } from '@prisma/client';
+import { Prisma, Network, AssetCode } from '@prisma/client';
+import { signerDb as prisma, businessDb } from './db.js';
 import { parseDecimalToBigInt, bigintToDecimalString, poolNetworkFeeFor } from '../utils/money.js';
 import { deriveKeys, isValidAddressForNetwork } from '../utils/address.js';
 import { normalizeTronAddressLocal } from './chains.js';
 import { payloadHash as broadcastPayloadHash } from './idempotency.js';
 
-const prisma = new PrismaClient({ log: ['error'] });
 const POOL_OWNER_ID = '__pool__';
 
 export interface SendPayload {
@@ -43,14 +43,22 @@ export interface ApprovalInput {
 // Built-in defaults. Operators should tighten these via env; every one can be
 // overridden per asset (SIGNER_AUTO_APPROVE_<ASSET>, SIGNER_DAILY_MAX_<ASSET>,
 // SIGNER_DAILY_USER_MAX_<ASSET>) or globally with *_DEFAULT.
+// Defaults must cover the whole fixed pool-denomination range (see
+// src/config/networks.ts POOL_DENOMINATIONS) INCLUDING the per-note network
+// fee a sweep carries on top (src/utils/money.ts DEFAULT_POOL_NETWORK_FEES:
+// ETH 0.0001, ...). The previous ETH default (0.1) rejected every 0.1 ETH
+// sweep (0.1001 > 0.1) and every 1 ETH payout; equals-boundaries fail the same
+// way on the middle tiers of every asset. A pool send still requires exact
+// business-record binding (verifySendRecord) -- the auto-approve threshold
+// only gates non-pool sends above it.
 export const DEFAULT_AUTO_APPROVE: Record<string, string> = {
-  BTC: '0.01', ETH: '0.1', BNB: '0.1', SOL: '1', TRX: '1000', XRP: '1000', XMR: '1',
+  BTC: '1', ETH: '10', BNB: '10', SOL: '100', TRX: '10000', XRP: '10000', XMR: '100',
 };
 export const DEFAULT_DAILY_GLOBAL: Record<string, string> = {
-  BTC: '0.05', ETH: '1', BNB: '1', SOL: '10', TRX: '5000', XRP: '5000', XMR: '5',
+  BTC: '10', ETH: '100', BNB: '100', SOL: '1000', TRX: '100000', XRP: '100000', XMR: '1000',
 };
 export const DEFAULT_DAILY_USER: Record<string, string> = {
-  BTC: '0.02', ETH: '0.5', BNB: '0.5', SOL: '5', TRX: '2000', XRP: '2000', XMR: '2',
+  BTC: '1', ETH: '10', BNB: '10', SOL: '100', TRX: '10000', XRP: '10000', XMR: '100',
 };
 
 function fail(code: string, message: string): Error {
@@ -168,6 +176,47 @@ export function verifyApproval(correlationId: string, p: SendPayload, approval: 
   return { keyId: approval.keyId };
 }
 
+/**
+ * The approval proof persisted on a SignerAuthorization row. A non-null
+ * approvalKeyId alone proves nothing: the signature, validity window and nonce
+ * must be stored with the row so the signer can re-verify the approval against
+ * SIGNER_APPROVER_PUBLIC_KEYS every time the row is used.
+ */
+function approvalFromRow(auth: any): ApprovalInput | null {
+  const keyId = typeof auth?.approvalKeyId === 'string' ? auth.approvalKeyId : '';
+  const signature = typeof auth?.approvalSignature === 'string' ? auth.approvalSignature : '';
+  const issuedAt = auth?.approvalIssuedAt;
+  const expiresAt = auth?.approvalExpiresAt;
+  if (!keyId || !signature || typeof issuedAt !== 'number' || typeof expiresAt !== 'number') return null;
+  const nonce = typeof auth?.approvalNonce === 'string' ? auth.approvalNonce : undefined;
+  return nonce !== undefined ? { keyId, signature, issuedAt, expiresAt, nonce } : { keyId, signature, issuedAt, expiresAt };
+}
+
+/**
+ * Re-verify the approval attached to an authorization row for the EXACT send
+ * being consumed. Runs at consumption time (not only at issuance) so a row
+ * forged or tampered with after issuance -- e.g. approvalKeyId set without a
+ * valid Ed25519 signature -- is refused. Amounts above the auto-approve limit
+ * require an approval even if the approval columns were stripped.
+ */
+function verifyStoredApproval(auth: any, correlationId: string, p: SendPayload, amountBig: bigint, envLike: Record<string, string | undefined> = process.env): void {
+  const auto = autoApproveFor(p.asset, envLike);
+  if (auth?.approvalKeyId != null) {
+    const proof = approvalFromRow(auth);
+    if (!proof) throw fail('APPROVAL_INVALID', 'Signer transaction authorization has no verifiable approval proof; a fresh Ed25519 approval is required');
+    const verified = verifyApproval(correlationId, p, proof, envLike);
+    if (verified.keyId !== auth.approvalKeyId) throw fail('APPROVAL_INVALID', 'Signer approval proof does not match the authorization row');
+    return;
+  }
+  // Pool sends (pool_<payoutId>, pool_sweep_<noteId>) are bound field-for-
+  // field to their DB record by verifySendRecord and carry fixed pool
+  // denominations, so they never need an out-of-band approval -- even when
+  // an operator has tightened SIGNER_AUTO_APPROVE_* below a denomination.
+  if (!isPoolCorrelation(correlationId) && amountBig > auto) {
+    throw fail('APPROVAL_REQUIRED', 'Send of ' + p.amount + ' ' + p.asset + ' exceeds the signer auto-approve limit (' + bigintToDecimalString(auto) + ' ' + p.asset + '); an Ed25519 approval signature from an authorized approver (SIGNER_APPROVER_PUBLIC_KEYS) is required');
+  }
+}
+
 function addrEq(network: Network, a: unknown, b: unknown): boolean {
   const x = String(a ?? ''); const y = String(b ?? '');
   if (network === Network.TRON) { try { return normalizeTronAddressLocal(x) === normalizeTronAddressLocal(y); } catch { return x === y; } }
@@ -200,7 +249,7 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
   if (correlationId.startsWith('withdrawal_')) {
     id = correlationId.slice('withdrawal_'.length);
     if (!id) deny('missing withdrawal id');
-    const w: any = await prisma.withdrawal.findUnique({ where: { id } }).catch(() => null);
+    const w: any = await businessDb.withdrawal.findUnique({ where: { id } }).catch(() => null);
     if (!w) deny('withdrawal record not found');
     if (w.mixed) deny('mixed withdrawals exit through the pool payout path, not a direct withdrawal send');
     if (w.userId !== p.fromUserId) deny('withdrawal owner mismatch');
@@ -214,7 +263,7 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
   if (correlationId.startsWith('order_release_')) {
     id = correlationId.slice('order_release_'.length);
     if (!id) deny('missing order id');
-    const o: any = await prisma.order.findUnique({ where: { id } }).catch(() => null);
+    const o: any = await businessDb.order.findUnique({ where: { id } }).catch(() => null);
     if (!o) deny('order record not found');
     if (o.sellerId !== p.fromUserId) deny('release sender is not the order seller');
     if (o.escrowNetwork !== p.network || o.escrowAsset !== p.asset) deny('release network/asset mismatch');
@@ -228,7 +277,7 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
   if (correlationId.startsWith('order_fee_')) {
     id = correlationId.slice('order_fee_'.length);
     if (!id) deny('missing order id');
-    const o: any = await prisma.order.findUnique({ where: { id } }).catch(() => null);
+    const o: any = await businessDb.order.findUnique({ where: { id } }).catch(() => null);
     if (!o) deny('order record not found');
     if (o.sellerId !== p.fromUserId) deny('fee sender is not the order seller');
     if (o.escrowNetwork !== p.network || o.escrowAsset !== p.asset) deny('fee network/asset mismatch');
@@ -244,7 +293,7 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
   if (correlationId.startsWith('pool_sweep_')) {
     id = correlationId.slice('pool_sweep_'.length);
     if (!id) deny('missing pool note id');
-    const n: any = await prisma.poolNote.findUnique({ where: { id } }).catch(() => null);
+    const n: any = await businessDb.poolNote.findUnique({ where: { id } }).catch(() => null);
     if (!n) deny('pool note record not found');
     if (p.fromUserId === POOL_OWNER_ID) deny('pool sweep must originate from the note owner, not the pool hot wallet');
     if (n.userId !== p.fromUserId) deny('pool note owner mismatch');
@@ -255,21 +304,57 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
     if (!master) deny('signer master secret missing; cannot verify pool address');
     const btcHrp = (envLike.BTC_NETWORK || 'mainnet') === 'mainnet' ? 'bc' : (envLike.BTC_NETWORK || '') === 'regtest' ? 'bcrt' : 'tb';
     let poolAddr = '';
-    try {
-      const keys = deriveKeys(master, envLike.WALLET_MNEMONIC || undefined, POOL_OWNER_ID, p.network, p.asset as AssetCode, 0, btcHrp);
-      poolAddr = keys.address;
-    } catch { deny('could not derive pool address'); }
+    if (p.network === Network.MONERO) {
+      // Monero addresses exist only in the wallet RPC; deriveKeys returns the
+      // 'XMR_DERIVE_VIA_WALLET_RPC:...' placeholder for MONERO, which can NEVER
+      // equal a real sweep destination -- comparing against it refused every
+      // XMR sweep. Ask the wallet RPC for the reserved pool subaddress
+      // (account 0, address_index 0) -- the same address the API sweeps to.
+      const walletRpc = xmrWalletRpcEndpoint(envLike);
+      if (!walletRpc) deny('XMR wallet RPC missing; cannot verify pool address');
+      let r: any = null;
+      try {
+        const resp = await fetch(walletRpc, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_address', params: { account_index: 0, address_index: 0 } }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!resp.ok) deny('XMR wallet RPC HTTP ' + resp.status + '; cannot verify pool address');
+        r = await resp.json();
+      } catch (e) {
+        if (e && typeof e === 'object' && (e as any).code === 'TX_NOT_AUTHORIZED') throw e;
+        deny('could not query XMR wallet RPC for pool address');
+      }
+      poolAddr = String(r?.result?.address ?? '');
+      if (!poolAddr) deny('XMR wallet RPC returned no pool address');
+    } else {
+      try {
+        const keys = deriveKeys(master, envLike.WALLET_MNEMONIC || undefined, POOL_OWNER_ID, p.network, p.asset as AssetCode, 0, btcHrp);
+        poolAddr = keys.address;
+      } catch { deny('could not derive pool address'); }
+    }
     if (!addrEq(p.network, poolAddr, p.toAddress)) deny('pool sweep destination is not the shared pool hot wallet');
-    // Amount must equal the original user debit (denomination + fee), or
-    // denomination + current fee when no debit row exists.
+    // Amount must equal the original user debit (denomination + fee) minus
+    // the sweep gas reserve the API left on the user address, or denomination
+    // + current fee when no debit row exists. The debit row memo records
+    // sweepGasReserve=<decimal>; legacy/fixture rows without it send the full
+    // debit (reserve 0).
     const denom = parseDecimalToBigInt(String(n.denomination));
     let expected = denom + poolNetworkFeeFor(p.asset, envLike);
-    const row: any = await prisma.escrowLedgerEntry.findFirst({
+    const row: any = await businessDb.escrowLedgerEntry.findFirst({
       where: { userId: n.userId, account: 'user:' + n.userId + ':available', txRef: n.id, entryType: 'WITHDRAWAL' },
-      orderBy: { createdAt: 'asc' }, select: { amount: true },
+      orderBy: { createdAt: 'asc' }, select: { amount: true, memo: true },
     }).catch(() => null);
     if (row) {
       try { const v = parseDecimalToBigInt(String(row.amount)); if (v >= denom) expected = v; } catch { /* fall back */ }
+      const memo = String(row.memo ?? '');
+      const gm = /sweepGasReserve=(\d+(?:\.\d+)?)/.exec(memo);
+      if (gm) {
+        try {
+          const reserve = parseDecimalToBigInt(gm[1]!);
+          if (reserve >= 0n && reserve < expected) expected -= reserve;
+        } catch { /* ignore malformed marker */ }
+      }
     }
     if (!amtEq(bigintToDecimalString(expected), p.amount)) deny('pool sweep amount does not match the funded note amount');
     return;
@@ -277,7 +362,7 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
   if (correlationId.startsWith('pool_')) {
     id = correlationId.slice('pool_'.length);
     if (!id) deny('missing pool payout id');
-    const payout: any = await prisma.poolPayout.findUnique({ where: { id } }).catch(() => null);
+    const payout: any = await businessDb.poolPayout.findUnique({ where: { id } }).catch(() => null);
     if (!payout) deny('pool payout record not found');
     if (p.fromUserId !== POOL_OWNER_ID) deny('pool payout must originate from the shared pool hot wallet');
     if (payout.network !== p.network || payout.asset !== p.asset) deny('pool payout network/asset mismatch');
@@ -289,8 +374,55 @@ export async function verifySendRecord(p: SendPayload, correlationId: string, en
   deny('unrecognized correlationId');
 }
 
+/**
+ * Normalised monero-wallet-rpc JSON-RPC endpoint for address lookups.
+ * XMR_WALLET_RPC_URL may be a bare wallet URL, a daemon URL (the deployments
+ * set XMR_RPC_URL to a public daemon, which cannot answer get_address), or
+ * already include the /json_rpc suffix -- normalise all of those. NEVER
+ * deriveKeys for MONERO: it returns a placeholder string, not an address.
+ */
+export function xmrWalletRpcEndpoint(envLike: Record<string, string | undefined>): string {
+  const raw = String(envLike.XMR_WALLET_RPC_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  return raw.endsWith('/json_rpc') ? raw : raw + '/json_rpc';
+}
+
+export async function xmrPoolAddress(envLike: Record<string, string | undefined> = process.env): Promise<string> {
+  const walletRpc = xmrWalletRpcEndpoint(envLike);
+  if (!walletRpc) return '';
+  const resp = await fetch(walletRpc, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'get_address', params: { account_index: 0, address_index: 0 } }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!resp.ok) throw new Error('XMR wallet RPC HTTP ' + resp.status);
+  const r: any = await resp.json();
+  return String(r?.result?.address ?? '');
+}
+
 function scopeGlobal(asset: string, day: string): string { return 'global:' + asset + ':' + day; }
 function scopeUser(asset: string, day: string, userId: string): string { return 'user:' + asset + ':' + day + ':' + userId; }
+
+export function isPoolCorrelation(correlationId: string): boolean {
+  return correlationId.startsWith('pool_sweep_') || correlationId.startsWith('pool_');
+}
+
+/**
+ * Daily-spend attribution. Pool payouts all broadcast from the shared pool
+ * hot wallet under fromUserId='__pool__', so keying their per-user spend by
+ * fromUserId capped the WHOLE PLATFORM at one user's daily limit (e.g.
+ * 0.02 BTC/day). Pool payouts are instead attributed to the payout's owner
+ * (PoolPayout.userId), resolved from the business record; sweeps already
+ * carry the note owner's id. Unresolvable pool records fall back to
+ * fromUserId, and the global daily cap still bounds total platform spend.
+ */
+export async function dailyScopeUserId(p: SendPayload, correlationId: string): Promise<string> {
+  if (!correlationId.startsWith('pool_') || correlationId.startsWith('pool_sweep_')) return p.fromUserId;
+  const id = correlationId.slice('pool_'.length);
+  if (!id) return p.fromUserId;
+  const payout: any = await businessDb.poolPayout.findUnique({ where: { id }, select: { userId: true } }).catch(() => null);
+  return payout?.userId ? String(payout.userId) : p.fromUserId;
+}
 
 async function readSpent(tx: any, scope: string): Promise<bigint> {
   const row = await tx.signerDailySpend.findUnique({ where: { scope } });
@@ -298,12 +430,12 @@ async function readSpent(tx: any, scope: string): Promise<bigint> {
   try { return parseDecimalToBigInt(String(row.spent)); } catch { return 0n; }
 }
 
-async function reserveInTx(tx: any, p: SendPayload, day: string, amountBig: bigint): Promise<void> {
+async function reserveInTx(tx: any, p: SendPayload, day: string, amountBig: bigint, scopeUserId: string = p.fromUserId): Promise<void> {
   const asset = p.asset;
   const gLimit = dailyGlobalLimitFor(asset);
   const uLimit = dailyUserLimitFor(asset);
   const gScope = scopeGlobal(asset, day);
-  const uScope = scopeUser(asset, day, p.fromUserId);
+  const uScope = scopeUser(asset, day, scopeUserId);
   const gSpent = await readSpent(tx, gScope);
   if (gLimit <= 0n || gSpent + amountBig > gLimit) {
     throw fail('DAILY_LIMIT_EXCEEDED', 'Signer daily limit exceeded for ' + asset + ': global daily cap ' + bigintToDecimalString(gLimit) + ' ' + asset + ' (already ' + bigintToDecimalString(gSpent) + ', requested ' + p.amount + ')');
@@ -321,7 +453,7 @@ async function reserveInTx(tx: any, p: SendPayload, day: string, amountBig: bigi
   });
   await tx.signerDailySpend.upsert({
     where: { scope: uScope },
-    create: { scope: uScope, asset: asset as AssetCode, day, userId: p.fromUserId, spent: new Prisma.Decimal(uNext) },
+    create: { scope: uScope, asset: asset as AssetCode, day, userId: scopeUserId, spent: new Prisma.Decimal(uNext) },
     update: { spent: new Prisma.Decimal(uNext) },
   });
 }
@@ -341,7 +473,7 @@ async function serializableRetry<T>(fn: (tx: any) => Promise<T>, attempts = 5): 
 }
 
 /** Non-reserving pre-check used by the authorize step (fail fast). */
-export async function checkDailyLimits(p: SendPayload, at: Date = new Date()): Promise<void> {
+export async function checkDailyLimits(p: SendPayload, at: Date = new Date(), correlationId?: string): Promise<void> {
   const day = utcDay(at);
   const amountBig = parseDecimalToBigInt(p.amount);
   const gLimit = dailyGlobalLimitFor(p.asset);
@@ -350,7 +482,8 @@ export async function checkDailyLimits(p: SendPayload, at: Date = new Date()): P
   if (gLimit <= 0n || gSpent + amountBig > gLimit) {
     throw fail('DAILY_LIMIT_EXCEEDED', 'Signer daily limit exceeded for ' + p.asset + ': global daily cap ' + bigintToDecimalString(gLimit) + ' ' + p.asset + ' (already ' + bigintToDecimalString(gSpent) + ', requested ' + p.amount + ')');
   }
-  const uSpent = await readSpent(prisma, scopeUser(p.asset, day, p.fromUserId));
+  const uScopeUserId = correlationId ? await dailyScopeUserId(p, correlationId) : p.fromUserId;
+  const uSpent = await readSpent(prisma, scopeUser(p.asset, day, uScopeUserId));
   if (uLimit <= 0n || uSpent + amountBig > uLimit) {
     throw fail('DAILY_LIMIT_EXCEEDED', 'Signer daily limit exceeded for ' + p.asset + ': per-user daily cap ' + bigintToDecimalString(uLimit) + ' ' + p.asset + ' (already ' + bigintToDecimalString(uSpent) + ', requested ' + p.amount + ')');
   }
@@ -383,25 +516,39 @@ export async function createAuthorization(correlationId: string, p: SendPayload,
   await verifySendRecord(p, correlationId);
   const auto = autoApproveFor(p.asset);
   let approvalKeyId: string | null = null;
+  let approvalProof: { approvalSignature: string; approvalIssuedAt: number; approvalExpiresAt: number; approvalNonce: string | null } | null = null;
   if (approval) {
     approvalKeyId = verifyApproval(correlationId, p, approval).keyId;
-  } else if (amountBig > auto) {
+    // Persist the proof so consumption can re-verify it (never trust the id alone).
+    approvalProof = {
+      approvalSignature: approval.signature,
+      approvalIssuedAt: approval.issuedAt,
+      approvalExpiresAt: approval.expiresAt,
+      approvalNonce: approval.nonce ?? null,
+    };
+  } else if (!isPoolCorrelation(correlationId) && amountBig > auto) {
     // Operator pre-approval handoff: the out-of-band approver script calls
     // /v1/authorize-send directly with the Ed25519 approval, creating an
     // AUTHORIZED row bound to this exact correlationId + payload hash. The
     // API's own authorize call (no approval key) may reuse that unexpired
-    // token; it can never be used for a different send.
-    const pre: any = await prisma.signerAuthorization.findFirst({
+    // token; it can never be used for a different send. Each candidate's
+    // stored approval proof is verified here -- a row with only a non-null
+    // approvalKeyId is not a pre-approval.
+    const candidates: any[] = await prisma.signerAuthorization.findMany({
       where: { correlationId, payloadHash: hash, status: 'AUTHORIZED', approvalKeyId: { not: null }, expiresAt: { gt: new Date() } },
       orderBy: { createdAt: 'desc' },
-    }).catch(() => null);
-    if (pre) {
-      await checkDailyLimits(p);
-      return { authorizationId: pre.id, expiresAt: pre.expiresAt.toISOString() };
+      take: 5,
+    }).catch(() => []);
+    for (const pre of candidates) {
+      try {
+        verifyStoredApproval(pre, correlationId, p, amountBig);
+        await checkDailyLimits(p, new Date(), correlationId);
+        return { authorizationId: pre.id, expiresAt: pre.expiresAt.toISOString() };
+      } catch { /* not a verifiable pre-approval; keep looking */ }
     }
     throw fail('APPROVAL_REQUIRED', 'Send of ' + p.amount + ' ' + p.asset + ' exceeds the signer auto-approve limit (' + bigintToDecimalString(auto) + ' ' + p.asset + '); an Ed25519 approval signature from an authorized approver (SIGNER_APPROVER_PUBLIC_KEYS) is required');
   }
-  await checkDailyLimits(p);
+  await checkDailyLimits(p, new Date(), correlationId);
   const expiresAt = new Date(Date.now() + ttlSec * 1000);
   const row = await prisma.signerAuthorization.create({
     data: {
@@ -414,6 +561,10 @@ export async function createAuthorization(correlationId: string, p: SendPayload,
       toAddress: p.toAddress,
       fromIndex: p.fromIndex,
       approvalKeyId,
+      approvalSignature: approvalProof?.approvalSignature ?? null,
+      approvalIssuedAt: approvalProof?.approvalIssuedAt ?? null,
+      approvalExpiresAt: approvalProof?.approvalExpiresAt ?? null,
+      approvalNonce: approvalProof?.approvalNonce ?? null,
       expiresAt,
     },
   });
@@ -438,13 +589,18 @@ export async function consumeAuthorizationAndReserve(authorizationId: string, co
     if (auth.correlationId !== correlationId || auth.payloadHash !== hash) throw fail('AUTHORIZATION_PAYLOAD_MISMATCH', 'Signer transaction authorization is bound to a different send');
     const now = new Date();
     if (auth.expiresAt.getTime() <= now.getTime()) throw fail('AUTHORIZATION_EXPIRED', 'Signer transaction authorization has expired; request a new one');
+    // Re-verify the Ed25519 approval proof now, at consumption, against the
+    // current approver keys and this exact payload. A row that merely carries
+    // a non-null approvalKeyId (e.g. forged directly in the database) is
+    // refused here.
+    verifyStoredApproval(auth, correlationId, p, amountBig);
     const consumed = await tx.signerAuthorization.updateMany({
       where: { id: authorizationId, status: 'AUTHORIZED', expiresAt: { gt: now } },
       data: { status: 'CONSUMED', consumedAt: now },
     });
     if (consumed.count !== 1) throw fail('AUTHORIZATION_USED', 'Signer transaction authorization was already consumed');
     const day = utcDay(now);
-    await reserveInTx(tx, p, day, amountBig);
+    await reserveInTx(tx, p, day, amountBig, await dailyScopeUserId(p, correlationId));
     return { day, amountBig };
   });
 }

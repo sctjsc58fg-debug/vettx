@@ -1,7 +1,7 @@
 // Pool (fixed-denomination custodial mixer) pure-logic mirrors: denomination
 // matching, note mint/spend-once, pool-never-negative, epoch shuffle integrity.
 import {test} from 'node:test'; import assert from 'node:assert/strict';
-import {canonicalAmount, amountsEqual, isListedDenomination, poolAccount, shuffleIds, claimUnspent, ledgerBalance, debitExact, parseDecimalToBigInt, bigintToDecimalString} from '../src/utils/poolMath.mjs';
+import {canonicalAmount, amountsEqual, isListedDenomination, poolAccount, shuffleIds, ledgerBalance, debitExact, parseDecimalToBigInt, bigintToDecimalString} from '../src/utils/poolMath.mjs';
 const DENOMS=['10','100','1000'];
 test('denomination matching: exact only, canonical forms equal',()=>{
   assert.equal(isListedDenomination('10',DENOMS),true);
@@ -13,14 +13,6 @@ test('denomination matching: exact only, canonical forms equal',()=>{
   assert.equal(isListedDenomination('abc',DENOMS),false);
   assert.equal(canonicalAmount('0.100'), '0.1');
   assert.equal(poolAccount('SEPOLIA','USDT','10.0'),'pool:SEPOLIA:USDT:10');
-});
-test('note spend-once: second claim of same note fails (double-spend mirror)',()=>{
-  const note={status:'UNSPENT'};
-  assert.equal(claimUnspent(note),true); assert.equal(note.status,'SPENT');
-  assert.equal(claimUnspent(note),false);
-  // concurrent-style: only one of two claimants wins
-  const n2={status:'UNSPENT'}; const wins=[claimUnspent(n2),claimUnspent(n2)].filter(Boolean).length;
-  assert.equal(wins,1);
 });
 test('pool never negative: debitExact denies overspend, exact debit drains to zero',()=>{
   assert.equal(debitExact(parseDecimalToBigInt('10'),'100'),null);

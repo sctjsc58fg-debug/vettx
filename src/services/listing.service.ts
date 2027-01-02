@@ -78,8 +78,15 @@ export class ListingService {
       ...(safe.minAmount !== undefined ? { minAmount: safe.minAmount } : {}),
       ...(safe.maxAmount !== undefined ? { maxAmount: safe.maxAmount } : {}),
     };
-    // Only owner (or staff) may move DRAFT <-> ACTIVE explicitly.
-    if (statusIsPublishable(input.status)) data.status = input.status;
+    // Only owner (or staff) may move DRAFT <-> ACTIVE explicitly, and ONLY
+    // from an owner-managed state. SOLD, FLAGGED and ARCHIVED are system-managed:
+    // an owner can never reactivate a sold or flagged listing by editing it.
+    if (statusIsPublishable(input.status)) {
+      if (!statusIsPublishable(listing.status)) {
+        throw new ValidationError('Listing with status ' + listing.status + ' cannot be reactivated; sold, flagged and archived listings are system-managed');
+      }
+      data.status = input.status;
+    }
 
     return prisma.listing.update({ where: { id: listingId }, data, include: listingInclude });
   }

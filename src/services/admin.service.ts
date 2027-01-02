@@ -1,6 +1,5 @@
 import { Role, ReportStatus, Prisma } from '@prisma/client';
-import { decryptTotpSecret, verifyTotpCode } from '../utils/totp.js';
-import { ConflictError } from '../utils/errors.js';
+import { requireTotpStepUpTx } from '../utils/stepUp.js';
 import prisma from '../utils/prisma.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
@@ -53,13 +52,11 @@ export class AdminService {
    */
   /** Mandatory TOTP step-up for role changes: a stolen admin access token alone must not mint new admins. Fails closed if the admin has not enrolled TOTP; consumes the matched step atomically. */
   private async assertAdminTotpTx(tx: Prisma.TransactionClient, adminId: string, totpCode?: string): Promise<void> {
-    const u = await tx.user.findUniqueOrThrow({ where: { id: adminId }, select: { totpEnabledAt: true, totpSecretEnc: true, totpLastStep: true } });
-    if (!u.totpEnabledAt || !u.totpSecretEnc) throw new ValidationError('Admin authenticator app (TOTP) must be enabled before changing roles - enable two-factor authentication in your account settings');
-    if (!totpCode) throw new ValidationError('A fresh authenticator code is required to change a user role');
-    const check = verifyTotpCode(decryptTotpSecret(u.totpSecretEnc), totpCode, u.totpLastStep);
-    if (!check.matched || check.step === null) throw new ValidationError('Invalid or previously used authenticator code');
-    const consumed = await tx.user.updateMany({ where: { id: adminId, totpLastStep: u.totpLastStep }, data: { totpLastStep: check.step } });
-    if (consumed.count === 0) throw new ConflictError('Authenticator code was used concurrently; request a new code');
+    await requireTotpStepUpTx(tx, adminId, totpCode, {
+      notEnabled: 'Admin authenticator app (TOTP) must be enabled before changing roles - enable two-factor authentication in your account settings',
+      missingCode: 'A fresh authenticator code is required to change a user role',
+      invalidCode: 'Invalid or previously used authenticator code',
+    });
   }
   async updateUserRole(actor: Actor, userId: string, role: Role, totpCode?: string) {
     const user = await prisma.user.findFirst({ where: { id: userId, deletedAt: null } });

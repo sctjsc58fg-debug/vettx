@@ -27,6 +27,7 @@ services:
     environment:
       # .env.soltest points SIGNER_URL at the host; in compose it is a service.
       SIGNER_URL: http://signer:8081
+      SIGNER_TLS_ENABLED: "false"
       TRON_RPC_URL: http://tron-stub:8090
       SOLANA_RPC_URL: http://solana-mainnet-unused.invalid:8899
       SOLANA_DEVNET_RPC_URL: http://solana-stub:8899
@@ -34,12 +35,14 @@ services:
   worker:
     environment:
       SIGNER_URL: http://signer:8081
+      SIGNER_TLS_ENABLED: "false"
       TRON_RPC_URL: http://tron-stub:8090
       SOLANA_RPC_URL: http://solana-mainnet-unused.invalid:8899
       SOLANA_DEVNET_RPC_URL: http://solana-stub:8899
 
   signer:
     environment:
+      SIGNER_TLS_ENABLED: "false"
       TRON_RPC_URL: http://tron-stub:8090
       SOLANA_RPC_URL: http://solana-mainnet-unused.invalid:8899
       SOLANA_DEVNET_RPC_URL: http://solana-stub:8899

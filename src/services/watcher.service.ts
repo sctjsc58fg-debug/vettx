@@ -47,7 +47,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   await Promise.all(workers);
   return out;
 }
-export interface DetectedTransfer { txHash: string; network: Network; asset: AssetCode; toAddress: string; receivedAmount: string; confirmations: number; }
+export interface DetectedTransfer { txHash: string; network: Network; asset: AssetCode; toAddress: string; receivedAmount: string; confirmations: number; outputIndex?: number; }
 
 export class DepositWatcher {
   private lastBlock: Record<string, number> = {}; // in-memory mirror; WatcherCursor row is the durable source
@@ -419,7 +419,7 @@ export class DepositWatcher {
     // ChainService re-validates downstream.
     try { t = { ...t, txHash: normalizeTxHash(t.network, t.txHash) }; } catch { return; }
     const { jobService } = await import('./job.service.js');
-    await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t }, 'scan:' + t.network + ':' + t.txHash);
+    await jobService.enqueue('DEPOSIT_SCAN_TRANSFER', { ...t }, 'scan:' + t.network + ':' + t.txHash + ':' + (t.toAddress ?? '').toLowerCase() + ':' + (t.outputIndex ?? ''));
   }
 
   /** Re-drive CONFIRMING intents from the DB once their tx crosses the threshold. */
@@ -464,6 +464,16 @@ export class DepositWatcher {
     }
   }
 
+  /** Page size for account-based tx-history scanners, clamped per chain below. */
+  private txPageSize(): number {
+    return Math.max(1, Math.min(1000, env.DEPOSIT_SCAN_TX_PAGE_SIZE));
+  }
+
+  /** Hard cap on pages fetched per address and per scan tick. */
+  private txMaxPages(): number {
+    return Math.max(1, Math.min(100, env.DEPOSIT_SCAN_MAX_TX_PAGES));
+  }
+
   async scanSolana(): Promise<number> {
     const { rpcProvidersRotating, advanceRpcRotation, isRpcRateLimitError, noteRpcRateLimited, noteRpcFailureForUrl, noteRpcSuccessForUrl } = await import('../config/networks.js');
     const { assertSolanaCluster } = await import('./chain.service.js');
@@ -483,13 +493,25 @@ export class DepositWatcher {
       const rpc = providers[0]?.url; if (!rpc) continue;
       try { await assertSolanaCluster(rpc, net); noteRpcSuccessForUrl(net, rpc); } catch (e) { onSolError(net, rpc, e); continue; }
       found += await this.scanAddresses('solana:' + net, { network: net, asset: AssetCode.SOL, isActive: true }, async (a) => {
-        const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: [a.address, { limit: 20 }] }).catch((e) => { onSolError(net, rpc, e); return null; });
+        const pageSize = Math.min(1000, this.txPageSize());
+        const maxPages = this.txMaxPages();
+        let before: string | undefined;
         let n = 0;
-        for (const s of res?.result ?? []) {
-          if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue;
-          if (s?.err != null) continue;
-          await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 });
-          n++;
+        for (let page = 0; page < maxPages; page++) {
+          const opts: Record<string, unknown> = { limit: pageSize, ...(before ? { before } : {}) };
+          const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: [a.address, opts] }).catch((e) => { onSolError(net, rpc, e); return null; });
+          if (!res) break;
+          const sigs: any[] = Array.isArray(res?.result) ? res.result : [];
+          if (sigs.length === 0) break;
+          for (const s of sigs) {
+            if (s?.confirmationStatus !== 'confirmed' && s?.confirmationStatus !== 'finalized') continue;
+            if (s?.err != null) continue;
+            await this.enqueueDetected({ txHash: String(s.signature), network: a.network, asset: AssetCode.SOL, toAddress: a.address, receivedAmount: '0', confirmations: 0 });
+            n++;
+          }
+          const last = sigs[sigs.length - 1]?.signature ? String(sigs[sigs.length - 1].signature) : '';
+          if (sigs.length < pageSize || !last || last === before) break;
+          before = last;
         }
         return n;
       });
@@ -500,20 +522,38 @@ export class DepositWatcher {
   async scanBtc(): Promise<number> {
     const esplora = (process.env.ESPLORA_API_URL || env.ESPLORA_API_URL || '').replace(/\/$/, ''); if (!esplora) return 0;
     return this.scanAddresses('btc', { network: Network.BITCOIN, isActive: true }, async (a) => {
-      const r = await fetch(esplora + '/address/' + a.address + '/txs', { signal: AbortSignal.timeout(15_000) }); if (!r.ok) return 0;
-      const txs = (await r.json()) as any[];
+      // Esplora returns server-sized pages; follow /txs/chain/:last_seen_txid
+      // to reach older confirmed transactions on busy addresses.
+      const maxPages = this.txMaxPages();
+      const seen = new Set<string>();
+      let path = '/address/' + a.address + '/txs';
       let n = 0;
-      for (const t of txs) {
-        if (!t?.status?.confirmed) continue;
-        // Reliable per-address net: outputs paying this address minus inputs
-        // spending from it (change/outgoing). ChainService re-verifies authoritatively.
-        let paidSat = 0n; let spentSat = 0n;
-        for (const v of (t.vout ?? []) as any[]) if (v?.scriptpubkey_address === a.address) paidSat += BigInt(v.value ?? 0);
-        for (const v of (t.vin ?? []) as any[]) if (v?.prevout?.scriptpubkey_address === a.address) spentSat += BigInt(v.prevout?.value ?? 0);
-        const netSat = paidSat - spentSat;
-        if (netSat <= 0n) continue;
-        await this.enqueueDetected({ txHash: String(t.txid), network: Network.BITCOIN, asset: AssetCode.BTC, toAddress: a.address, receivedAmount: scaleDownLocal(netSat, 8), confirmations: Number(t.status?.confirmations ?? 0) });
-        n++;
+      for (let page = 0; page < maxPages; page++) {
+        const r = await fetch(esplora + path, { signal: AbortSignal.timeout(15_000) }).catch(() => null);
+        if (!r?.ok) break;
+        const txs = (await r.json().catch(() => null)) as any[] | null;
+        if (!Array.isArray(txs) || txs.length === 0) break;
+        let fresh = 0;
+        for (const t of txs) {
+          const txid = String(t?.txid ?? '');
+          if (!txid || seen.has(txid)) continue;
+          seen.add(txid);
+          fresh++;
+          if (!t?.status?.confirmed) continue;
+          // Reliable per-address net: outputs paying this address minus inputs
+          // spending from it (change/outgoing). ChainService re-verifies authoritatively.
+          let paidSat = 0n; let spentSat = 0n;
+          for (const v of (t.vout ?? []) as any[]) if (v?.scriptpubkey_address === a.address) paidSat += BigInt(v.value ?? 0);
+          for (const v of (t.vin ?? []) as any[]) if (v?.prevout?.scriptpubkey_address === a.address) spentSat += BigInt(v.prevout?.value ?? 0);
+          const netSat = paidSat - spentSat;
+          if (netSat <= 0n) continue;
+          await this.enqueueDetected({ txHash: txid, network: Network.BITCOIN, asset: AssetCode.BTC, toAddress: a.address, receivedAmount: scaleDownLocal(netSat, 8), confirmations: Number(t.status?.confirmations ?? 0) });
+          n++;
+        }
+        const lastConfirmed = [...txs].reverse().find((t) => t?.status?.confirmed && t?.txid)?.txid;
+        const lastTxid = lastConfirmed ? String(lastConfirmed) : '';
+        if (fresh === 0 || !lastTxid) break;
+        path = '/address/' + a.address + '/txs/chain/' + encodeURIComponent(lastTxid);
       }
       return n;
     });
@@ -584,14 +624,26 @@ export class DepositWatcher {
     const { rpcUrlFor } = await import('../config/networks.js');
     const rpc = rpcUrlFor(Network.XRP); if (!rpc) return 0;
     return this.scanAddresses('xrp', { network: Network.XRP, isActive: true }, async (a) => {
-      const res0 = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'account_tx', params: [{ account: a.address, limit: 20, forward: false }] }).catch(() => null);
+      const pageSize = Math.min(400, this.txPageSize());
+      const maxPages = this.txMaxPages();
+      let marker: unknown = undefined;
       let n = 0;
-      for (const t of res0?.result?.transactions ?? []) {
-        const hash = String(t?.tx?.hash ?? ''); if (!hash) continue;
-        const code = String(t?.meta?.TransactionResult ?? '');
-        if (code && code !== 'tesSUCCESS') continue;
-        await this.enqueueDetected({ txHash: hash, network: Network.XRP, asset: AssetCode.XRP, toAddress: a.address, receivedAmount: '0', confirmations: 1 });
-        n++;
+      for (let page = 0; page < maxPages; page++) {
+        const params: Record<string, unknown> = { account: a.address, limit: pageSize, forward: false, ...(marker !== undefined ? { marker } : {}) };
+        const res = await rpcJson(rpc, { jsonrpc: '2.0', id: 1, method: 'account_tx', params: [params] }).catch(() => null);
+        if (!res) break;
+        const txs: any[] = Array.isArray(res?.result?.transactions) ? res.result.transactions : [];
+        if (txs.length === 0) break;
+        for (const t of txs) {
+          const hash = String(t?.tx?.hash ?? t?.tx_json?.hash ?? ''); if (!hash) continue;
+          const code = String(t?.meta?.TransactionResult ?? '');
+          if (code && code !== 'tesSUCCESS') continue;
+          await this.enqueueDetected({ txHash: hash, network: Network.XRP, asset: AssetCode.XRP, toAddress: a.address, receivedAmount: '0', confirmations: 1 });
+          n++;
+        }
+        const next = res?.result?.marker;
+        if (next === undefined || next === null || next === '' || next === marker) break;
+        marker = next;
       }
       return n;
     });
@@ -619,16 +671,27 @@ export class DepositWatcher {
     const { rpcUrlFor } = await import('../config/networks.js');
     const rpc = (rpcUrlFor(Network.TRON) ?? '').replace(/\/$/, ''); if (!rpc) return 0;
     return this.scanAddresses('tron', { network: Network.TRON, asset: AssetCode.TRX, isActive: true }, async (a) => {
-      const res = await fetch(rpc + '/v1/accounts/' + encodeURIComponent(a.address) + '/transactions?limit=20&only_confirmed=true&onlyTo=true', { signal: AbortSignal.timeout(15_000) }).catch(() => null);
-      if (!res?.ok) return 0;
-      const body: any = await res.json().catch(() => null);
+      const pageSize = Math.min(200, this.txPageSize());
+      const maxPages = this.txMaxPages();
+      let fingerprint: string | undefined;
       let n = 0;
-      for (const t of body?.data ?? []) {
-        const hash = String(t?.txID ?? ''); if (!hash) continue;
-        const ret = String(t?.contractRet ?? t?.ret?.[0]?.contractRet ?? ''); if (ret && ret !== 'SUCCESS') continue;
-        if (t?.raw_data?.contract?.some?.((c: any) => c?.type && c.type !== 'TransferContract')) continue;
-        await this.enqueueDetected({ txHash: hash, network: Network.TRON, asset: AssetCode.TRX, toAddress: a.address, receivedAmount: '0', confirmations: Number((t?.blockNumber ?? t?.raw_data?.blockNumber) ? 1 : 0) });
-        n++;
+      for (let page = 0; page < maxPages; page++) {
+        const url = rpc + '/v1/accounts/' + encodeURIComponent(a.address) + '/transactions?limit=' + pageSize + '&only_confirmed=true&onlyTo=true' + (fingerprint ? '&fingerprint=' + encodeURIComponent(fingerprint) : '');
+        const res = await fetch(url, { signal: AbortSignal.timeout(15_000) }).catch(() => null);
+        if (!res?.ok) break;
+        const body: any = await res.json().catch(() => null);
+        const txs: any[] = Array.isArray(body?.data) ? body.data : [];
+        if (txs.length === 0) break;
+        for (const t of txs) {
+          const hash = String(t?.txID ?? ''); if (!hash) continue;
+          const ret = String(t?.contractRet ?? t?.ret?.[0]?.contractRet ?? ''); if (ret && ret !== 'SUCCESS') continue;
+          if (t?.raw_data?.contract?.some?.((c: any) => c?.type && c.type !== 'TransferContract')) continue;
+          await this.enqueueDetected({ txHash: hash, network: Network.TRON, asset: AssetCode.TRX, toAddress: a.address, receivedAmount: '0', confirmations: Number((t?.blockNumber ?? t?.raw_data?.blockNumber) ? 1 : 0) });
+          n++;
+        }
+        const next = body?.meta?.fingerprint ? String(body.meta.fingerprint) : '';
+        if (!next || next === fingerprint) break;
+        fingerprint = next;
       }
       return n;
     });

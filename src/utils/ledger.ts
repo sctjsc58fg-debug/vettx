@@ -135,6 +135,18 @@ export async function applyLedgerBalanceDeltaTx(
   return parseDecimalToBigInt(String(upserted[0]?.balance ?? '0'));
 }
 
+/**
+ * Shared ledger writer: inserts the EscrowLedgerEntry row and updates the
+ * LedgerBalance table in the SAME caller transaction (escrow passes an
+ * orderId, pool rows are not order-linked). O(1) reads can never drift from
+ * the ledger (both commit or roll back together).
+ */
+export async function writeLedgerEntryTx(tx: any, args: any) {
+  const entry = await tx.escrowLedgerEntry.create({ data: { orderId: args.orderId, userId: args.userId, entryType: args.type, account: args.account, counterAccount: args.counter, amount: new Prisma.Decimal(args.amount), asset: args.asset, network: args.network, txRef: args.txRef, idempotencyKey: args.idem, balanceAfter: args.balanceAfter ? new Prisma.Decimal(args.balanceAfter) : undefined, memo: args.memo } });
+  await applyLedgerBalanceDeltaTx(tx, { account: args.account, asset: args.asset, network: args.network, signedDeltaBig: ledgerSignedDeltaBigInt(args.type, args.amount) });
+  return entry;
+}
+
 /** Apply several signed deltas (may share a key; each is added exactly once). */
 export async function applyLedgerBalanceDeltasTx(
   client: LedgerClient,

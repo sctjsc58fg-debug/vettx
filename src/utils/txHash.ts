@@ -93,15 +93,27 @@ export function solanaSiblingCreditKeys(network: Network, txHash: string): strin
   return ['deposit:' + sibling + ':' + txHash, 'pool-deposit:' + sibling + ':' + txHash];
 }
 
-export async function solanaCreditRecordedOnSiblingNetwork(client: any, network: Network, txHash: string): Promise<boolean> {
+export async function solanaCreditRecordedOnSiblingNetwork(client: any, network: Network, txHash: string, outputIndex?: number): Promise<boolean> {
   const sibling = solanaSiblingNetwork(network);
   if (!sibling) return false;
-  for (const prefix of ['deposit:', 'pool-deposit:']) {
-    const hit = await client.escrowLedgerEntry.findUnique({ where: { idempotencyKey: prefix + sibling + ':' + txHash }, select: { id: true } }).catch(() => null);
-    if (hit) return true;
+  // Per-output guard: only the SAME output on the sibling network blocks.
+  // A batched tx paying two recipients ON MAINNET must still credit both;
+  // the bare-txHash block below would strand every output after the first.
+  const suffix = outputIndex ?? 0;
+  const key = suffix === 0 ? 'deposit:' + sibling + ':' + txHash : 'deposit:' + sibling + ':' + txHash + ':' + suffix;
+  const hit = await client.escrowLedgerEntry.findUnique({ where: { idempotencyKey: key }, select: { id: true } }).catch(() => null);
+  if (hit) return true;
+  if (suffix === 0) {
+    const legacy = await client.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-deposit:' + sibling + ':' + txHash }, select: { id: true } }).catch(() => null);
+    if (legacy) return true;
+    // Legacy bare-hash guard for pre-per-output rows: any suffixed sibling
+    // credit also blocks output 0 (it credited this signature's outputs there).
+    const suffixed = await client.escrowLedgerEntry.findFirst({ where: { idempotencyKey: { startsWith: 'deposit:' + sibling + ':' + txHash + ':' } }, select: { id: true } }).catch(() => null);
+    if (suffixed) return true;
+    const intent = await client.depositIntent.findFirst({ where: { network: sibling, txHash, status: 'CREDITED', outputIndex: { in: [null, 0] } }, select: { id: true } }).catch(() => null);
+    return !!intent;
   }
-  const intent = await client.depositIntent.findFirst({ where: { network: sibling, txHash, status: 'CREDITED' }, select: { id: true } }).catch(() => null);
-  return !!intent;
+  return false;
 }
 
 export function canonicalTxHashFromChain(network: Network, chainTxHash: string | undefined | null, requestedTxHash: string): string {

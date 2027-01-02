@@ -6,6 +6,7 @@
 import { Network, AssetCode } from '@prisma/client';
 import { env } from '../config/env.js';
 import { deriveRealAddress, isValidAddressForNetwork } from './address.js';
+import { NETWORK_ASSETS } from './chainMeta.js';
 import { authorizeSendRemote, signAndBroadcastRemote, SignerClientError, type SignerApprovalInput } from './signerClient.js';
 
 export interface SendArgs {
@@ -26,18 +27,6 @@ export interface SendArgs {
    */
   approval?: SignerApprovalInput;
 }
-
-const NATIVE: Partial<Record<Network, AssetCode[]>> = {
-  [Network.SEPOLIA]: [AssetCode.ETH],
-  [Network.ETHEREUM]: [AssetCode.ETH],
-  [Network.BSC]: [AssetCode.BNB],
-  [Network.BITCOIN]: [AssetCode.BTC],
-  [Network.SOLANA]: [AssetCode.SOL],
-  [Network.SOLANA_DEVNET]: [AssetCode.SOL],
-  [Network.XRP]: [AssetCode.XRP],
-  [Network.TRON]: [AssetCode.TRX],
-  [Network.MONERO]: [AssetCode.XMR],
-};
 
 
 /** Sync path: only when API still has WALLET_MASTER_SECRET (public derive). */
@@ -62,7 +51,7 @@ export async function sendFromUserWallet(args: SendArgs): Promise<string> {
   const userId = args.fromUserId ?? args.userId;
   if (!userId) throw new Error('sendFromUserWallet requires fromUserId');
 
-  const allowed = NATIVE[args.network] ?? [];
+  const allowed = NETWORK_ASSETS[args.network] ?? [];
   if (allowed.length && !allowed.includes(args.asset)) {
     throw new SignerClientError('UNSUPPORTED', `Only native currency is supported for ${args.network}; got ${args.asset}`);
   }

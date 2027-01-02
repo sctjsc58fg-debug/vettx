@@ -7,6 +7,7 @@ import {test} from 'node:test'; import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
 const networks = readFileSync('src/config/networks.ts','utf8');
+const chainMeta = readFileSync('src/utils/chainMeta.ts','utf8');
 const alchemy = readFileSync('src/config/alchemy.ts','utf8');
 const envSrc = readFileSync('src/config/env.ts','utf8');
 const chain = readFileSync('src/services/chain.service.ts','utf8');
@@ -29,9 +30,10 @@ test('QuickNode per-chain RPC URLs are configured (ETH/Sepolia/BSC/SOL/devnet)',
 
 test('rpcProvidersFor unions Alchemy+QuickNode+explicit; public only last resort',()=>{
   assert.match(networks,/export function rpcProvidersFor/);
-  assert.match(networks,/add\('alchemy', alchemy\);/);
-  assert.match(networks,/add\('quicknode', quicknode\);/);
-  assert.match(networks,/if \(!out\.length && explicit && explicitIsDefault\) add\('public', explicit\);/);
+  assert.match(networks,/rpcProvidersForNetwork\(n, env as unknown as RpcEnv\)/);
+  assert.match(chainMeta,/add\('alchemy', alchemy\);/);
+  assert.match(chainMeta,/add\('quicknode', quicknode\);/);
+  assert.match(chainMeta,/if \(!out\.length && explicit && explicitIsDefault\) add\('public', explicit\);/);
 });
 
 test('rotation advances per call and cools a rate-limited provider down',()=>{
@@ -73,7 +75,8 @@ test('watcher rotates per tick; Alchemy Transfers API stays Alchemy-gated',()=>{
 test('signer rotates broadcasts but never fails over after signing',()=>{
   assert.match(signer,/signerNextRpc/);
   assert.match(signer,/signerNoteRpc/);
-  assert.match(signer,/QUICKNODE_RPC_URL_SOLANA/);
+  assert.match(chainMeta,/QUICKNODE_RPC_URL_SOLANA/);
+  assert.match(signer,/rpcProvidersForNetwork\(n, process\.env as unknown as RpcEnv\)/);
   assert.match(signer,/signed = true/);
   assert.match(signer,/if \(!signed &&/);
   assert.match(signer,/evmNativeSendVia/);

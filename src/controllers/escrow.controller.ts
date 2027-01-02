@@ -13,7 +13,7 @@ export class EscrowController {
   depositAddress = async(req:Req,res:FastifyReply)=>{ const r=await walletService.getOrCreateDepositAddress(req.user!.id, req.body.network, req.body.asset); return res.send({success:true,data:r}); };
   payoutAddress = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.registerPayoutAddress(req.user!.id, req.body); return res.status(201).send({success:true,data:r}); };
   setup = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.setupOrder(req.params.id, req.user as never, req.body.network, req.body.asset, String(req.body.amount), req.body.payoutAddress); return res.send({success:true,data:r}); };
-  acceptTerms = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.acceptEscrowTerms(req.params.id, req.user as never, req.body?.payoutAddress); return res.send({success:true,data:r}); };
+  acceptTerms = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.acceptEscrowTerms(req.params.id, req.user as never, req.body?.payoutAddress, req.body?.termsHash); return res.send({success:true,data:r}); };
   depositIntent = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.getDepositIntent(req.params.id, req.user as never); return res.send({success:true,data:r}); };
   markFiatSent = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.markFiatSent(req.params.id, req.user as never, req.body); return res.send({success:true,data:r}); };
   confirmFiat = async(req:Req,res:FastifyReply)=>{ const r=await this.escrow.confirmFiatReceived(req.params.id, req.user as never, req.body); return res.send({success:true,data:r}); };

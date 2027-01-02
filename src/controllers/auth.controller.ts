@@ -12,7 +12,9 @@ export class AuthController {
   };
 
   login = async (request: FastifyRequest<{ Body: LoginInput }>, reply: FastifyReply) => {
-    const result = await this.authService.login(request.body);
+    // Pass the requesting client (IP) so failures only lock this client's login
+    // attempts for that account, never the account globally.
+    const result = await this.authService.login({ ...request.body, clientIp: request.ip });
     return reply.send({ success: true, data: result });
   };
 

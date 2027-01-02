@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 const pool = readFileSync(new URL('../src/services/pool.service.ts', import.meta.url), 'utf8');
 const esc = readFileSync(new URL('../src/services/escrow.service.ts', import.meta.url), 'utf8');
 const money = readFileSync(new URL('../src/utils/money.ts', import.meta.url), 'utf8');
+const poolMathSrc = readFileSync(new URL('../src/utils/poolMath.mjs', import.meta.url), 'utf8');
 const compose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
 
 // (1) Pool path never subtracts a gas reserve.
@@ -23,7 +24,8 @@ assert.ok(pool.includes('export async function poolFundDebitBigInt'), 'original 
 assert.ok(pool.includes('const sweepBig = await poolFundDebitBigInt('), 'sweep sends the original debit (denomination + network fee)');
 assert.ok(/private payoutSendAmount\(p: \{ asset: any; denomination: any \}\): string \{[\s\S]*?return bigintToDecimalString\(denom\);/.test(pool), 'payout sends the full denomination');
 assert.ok(pool.includes('const feeBig = poolNetworkFeeFor(asset, process.env);') && pool.includes('const candidate = bigintToDecimalString(denomBig + feeBig + k * tagStep);'), 'direct deposits ask denomination + fee + tag');
-assert.ok(pool.includes('const totalBig = denomBig + feeBig;') && pool.includes('amount: bigintToDecimalString(totalBig)'), 'balance-funded entries debit denomination + fee');
+assert.ok(pool.includes('const totalBig = denomBig + feeBig;') && pool.includes('const totalDebitBig = totalBig + sweepGasBig;') && pool.includes('amount: bigintToDecimalString(totalDebitBig)'), 'balance-funded entries debit denomination + fee + up-front sweep gas reserve');
+assert.ok(pool.includes('sweepGasReserve='), 'original debit row memo records the sweep gas reserve');
 assert.ok(pool.includes('poolUsableTagSlots(denomsForAsset, asset, feeBig)'), 'fee must fit inside the tag window (fail closed otherwise)');
 assert.ok(pool.includes('const feeBig = poolNetworkFeeFor') && pool.includes("networkFee: bigintToDecimalString(feeBig)"), 'intent response discloses the network fee');
 
@@ -36,7 +38,8 @@ assert.ok(!pool.includes('amount: p.denomination.toString(), toAddress: p.toAddr
   'payout rediscovery does not hardcode any other expected amount');
 
 // Explicit network fee defaults/config.
-assert.ok(money.includes('DEFAULT_POOL_NETWORK_FEES') && money.includes('POOL_NETWORK_FEE_') && money.includes('export function poolNetworkFeeFor'));
+assert.ok(poolMathSrc.includes('DEFAULT_POOL_NETWORK_FEES') && poolMathSrc.includes('POOL_NETWORK_FEE_') && poolMathSrc.includes('export function poolNetworkFeeFor'));
+assert.ok(money.includes("from './poolMath.mjs'"), 'money.ts re-exports the single math module');
 assert.ok(compose.includes('POOL_NETWORK_FEE_BTC') && compose.includes('POOL_NETWORK_FEE_TRX') && compose.includes('POOL_NETWORK_FEE_DEFAULT'));
 // Compose TRX fee 0.3 with tag step keeps direct asks inside (10, 11) TRX.
 assert.ok(compose.includes('POOL_NETWORK_FEE_TRX: ${POOL_NETWORK_FEE_TRX:-0.3}'));

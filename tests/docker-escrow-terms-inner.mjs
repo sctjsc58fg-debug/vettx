@@ -86,6 +86,8 @@ try {
   r = await req('POST', '/api/escrow/orders/' + orderId + '/setup', { network: 'TRON', asset: 'TRX', amount: '10' }, sellerToken2);
   check('valid proposal ok', r.status === 200, r.text);
   check('proposal returns requiresBuyerAcceptance, no intent', r.json?.data?.requiresBuyerAcceptance === true && !r.json?.data?.intentId, r.text);
+  const termsHash10 = r.json?.data?.termsHash;
+  check('proposal response carries a 64-char termsHash', typeof termsHash10 === 'string' && /^[0-9a-f]{64}$/.test(termsHash10), JSON.stringify(termsHash10));
   o = await prisma.order.findUnique({ where: { id: orderId } });
   check('status still ACCEPTED with terms recorded unagreed', o.status === 'ACCEPTED' && o.expectedCryptoAmount?.toString() === '10' && o.buyerAgreedAt === null, JSON.stringify({s:o.status,amt:o.expectedCryptoAmount?.toString(),agreed:o.buyerAgreedAt}));
   const intents0 = await prisma.depositIntent.count({ where: { orderId } });
@@ -98,26 +100,60 @@ try {
   check('order not locked', o.status !== 'CRYPTO_LOCKED' && !o.lockedAmount, o.status);
 
   note('=== 4) seller cannot accept own terms; outsider cannot accept ===');
-  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', {}, sellerToken2);
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: termsHash10 }, sellerToken2);
   check('seller self-accept refused (403)', r.status === 403, r.status + ' ' + r.text);
+  r = await req('GET', '/api/orders/' + orderId, undefined, buyerToken2);
+  check('order GET exposes the current termsHash to the buyer', r.status === 200 && r.json?.data?.termsHash === termsHash10, r.status + ' ' + r.text);
 
-  note('=== 5) buyer accepts -> AWAITING_DEPOSIT + intent minted ===');
+  note('=== 4a) accept-terms requires a correct terms hash ===');
   r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', {}, buyerToken2);
-  check('buyer accept ok', r.status === 200 && r.json?.data?.status === 'AWAITING_DEPOSIT' && !!r.json?.data?.intentId && !!r.json?.data?.depositAddress, r.text);
+  check('accept without termsHash refused (400)', r.status === 400, r.status + ' ' + r.text);
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: 'not-a-hash' }, buyerToken2);
+  check('accept with malformed termsHash refused (400)', r.status === 400, r.status + ' ' + r.text);
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: 'a'.repeat(64) }, buyerToken2);
+  check('accept with wrong termsHash refused (409 conflict)', r.status === 409, r.status + ' ' + r.text);
   o = await prisma.order.findUnique({ where: { id: orderId } });
-  check('agreement snapshot recorded', !!o.buyerAgreedAt && o.buyerAgreedAsset === 'TRX' && o.buyerAgreedNetwork === 'TRON' && o.buyerAgreedAmount?.toString() === '10', JSON.stringify({a:o.buyerAgreedAt,asset:o.buyerAgreedAsset,amt:o.buyerAgreedAmount?.toString()}));
+  check('refused accepts leave no agreement hash and no intent', o.status === 'ACCEPTED' && o.buyerAgreedAt === null && o.buyerAgreedTermsHash === null && (await prisma.depositIntent.count({ where: { orderId } })) === 0, JSON.stringify({s:o.status, agreed:o.buyerAgreedAt, hash:o.buyerAgreedTermsHash}));
+
+  note('=== 4b) seller re-proposes different terms right before the click ===');
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/setup', { network: 'TRON', asset: 'TRX', amount: '12' }, sellerToken2);
+  const termsHash12 = r.json?.data?.termsHash;
+  check('re-proposal to 12 ok with a new termsHash', r.status === 200 && typeof termsHash12 === 'string' && /^[0-9a-f]{64}$/.test(termsHash12) && termsHash12 !== termsHash10, r.text);
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: termsHash10 }, buyerToken2);
+  check('accept carrying the pre-re-proposal hash refused (409)', r.status === 409, r.status + ' ' + r.text);
+  o = await prisma.order.findUnique({ where: { id: orderId } });
+  check('order still ACCEPTED at 12 with no agreement/intent', o.status === 'ACCEPTED' && o.expectedCryptoAmount?.toString() === '12' && o.buyerAgreedAt === null && (await prisma.depositIntent.count({ where: { orderId } })) === 0, JSON.stringify({s:o.status, amt:o.expectedCryptoAmount?.toString(), agreed:o.buyerAgreedAt}));
+
+  note('=== 4c) identical re-proposal still bumps the version and invalidates the hash ===');
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/setup', { network: 'TRON', asset: 'TRX', amount: '12' }, sellerToken2);
+  const termsHash12b = r.json?.data?.termsHash;
+  check('identical re-proposal yields a different termsHash (version bound)', r.status === 200 && typeof termsHash12b === 'string' && /^[0-9a-f]{64}$/.test(termsHash12b) && termsHash12b !== termsHash12, r.text);
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: termsHash12 }, buyerToken2);
+  check('accept with the pre-identical-re-proposal hash refused (409)', r.status === 409, r.status + ' ' + r.text);
+  r = await req('GET', '/api/orders/' + orderId, undefined, buyerToken2);
+  check('order GET now returns the latest termsHash', r.status === 200 && r.json?.data?.termsHash === termsHash12b, r.status + ' ' + r.text);
+  o = await prisma.order.findUnique({ where: { id: orderId } });
+  check('still ACCEPTED, no agreement/intent after identical re-proposal', o.status === 'ACCEPTED' && o.buyerAgreedAt === null && (await prisma.depositIntent.count({ where: { orderId } })) === 0, JSON.stringify({s:o.status, agreed:o.buyerAgreedAt}));
+
+  note('=== 5) buyer accepts the CURRENT terms -> AWAITING_DEPOSIT + intent minted ===');
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: termsHash12b }, buyerToken2);
+  check('buyer accept ok', r.status === 200 && r.json?.data?.status === 'AWAITING_DEPOSIT' && !!r.json?.data?.intentId && !!r.json?.data?.depositAddress && r.json?.data?.termsHash === termsHash12b, r.text);
+  o = await prisma.order.findUnique({ where: { id: orderId } });
+  check('agreement snapshot recorded with accepted terms hash', !!o.buyerAgreedAt && o.buyerAgreedAsset === 'TRX' && o.buyerAgreedNetwork === 'TRON' && o.buyerAgreedAmount?.toString() === '12' && o.buyerAgreedTermsHash === termsHash12b, JSON.stringify({a:o.buyerAgreedAt,asset:o.buyerAgreedAsset,amt:o.buyerAgreedAmount?.toString(),hash:o.buyerAgreedTermsHash}));
   const intents1 = await prisma.depositIntent.count({ where: { orderId } });
   check('exactly one deposit intent after accept', intents1 === 1, String(intents1));
 
-  note('=== 6) double-accept refused ===');
-  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', {}, buyerToken2);
+  note('=== 6) double-accept refused; re-proposal after accept refused ===');
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/accept-terms', { termsHash: termsHash12b }, buyerToken2);
   check('second accept refused', r.status >= 400, r.status + ' ' + r.text);
+  r = await req('POST', '/api/escrow/orders/' + orderId + '/setup', { network: 'TRON', asset: 'TRX', amount: '20' }, sellerToken2);
+  check('seller re-proposal after buyer accepted refused', r.status >= 400, r.status + ' ' + r.text);
 
   note('=== 7) happy path: seller funds from balance after accept ===');
   r = await req('POST', '/api/escrow/orders/' + orderId + '/fund-from-balance', {}, sellerToken2);
-  check('fund-from-balance ok after accept', r.status === 200 && r.json?.data?.status === 'CRYPTO_LOCKED' && r.json?.data?.lockedAmount?.toString() === '10', r.text);
+  check('fund-from-balance ok after accept', r.status === 200 && r.json?.data?.status === 'CRYPTO_LOCKED' && r.json?.data?.lockedAmount?.toString() === '12', r.text);
   const bal = (await req('GET', '/api/escrow/wallet/balance?network=TRON&asset=TRX', undefined, sellerToken2)).json?.data?.balance;
-  check('seller balance debited 100 -> 90', bal === '90', bal);
+  check('seller balance debited 100 -> 88', bal === '88', bal);
 
   note('=== 8) listing-asset mismatch order: seller substituting another asset is rejected ===');
   const listing2 = await prisma.listing.create({ data: { title: 'Escrow terms listing two', description: 'second fixture', price: '100', currency: 'USD', asset: 'TRX', minAmount: '1', maxAmount: '50', status: 'ACTIVE', images: [], sellerId, categoryId: cat.id } });

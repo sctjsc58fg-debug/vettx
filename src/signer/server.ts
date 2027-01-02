@@ -19,7 +19,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { claimBroadcast, completeBroadcast, failBroadcast, isDefiniteNoBroadcastCode, resolveUnknownAsNotSent, recordSignedBroadcast, lookupBroadcast } from './idempotency.js';
 import { parseDecimalToBigInt } from '../utils/money.js';
-import { createAuthorization, consumeAuthorizationAndReserve, releaseDailySpend, validateApproverKeysConfig } from './authorization.js';
+import { createAuthorization, consumeAuthorizationAndReserve, releaseDailySpend, validateApproverKeysConfig, xmrPoolAddress } from './authorization.js';
 import { senderQueue, senderKey } from './senderQueue.js';
 
 // Minimal env for signer process (does not load full API env schema)
@@ -171,6 +171,13 @@ app.post('/v1/derive-address', rateLimitFor('SIGNER_RATE_LIMIT_DERIVE_MAX', 600)
   }
   const { userId, network, asset, index } = parsed.data;
   try {
+    // MONERO: deriveKeys returns only a placeholder ('XMR_DERIVE_VIA_WALLET_RPC:...');
+    // real addresses live in monero-wallet-rpc. The pool subaddress is index 0.
+    if (network === Network.MONERO) {
+      const address = await xmrPoolAddress(process.env);
+      if (!address) throw new Error('XMR wallet RPC returned no pool address');
+      return { address, network, asset, index };
+    }
     const keys = deriveKeys(MASTER, MNEMONIC, userId, network, asset, index, btcHrp());
     return { address: keys.address, network, asset, index };
   } catch (e: any) {

@@ -7,20 +7,21 @@ import { chainService } from './chain.service.js';
 import { sendFromUserWallet } from '../utils/signer.js';
 import { lookupBroadcastRemote } from '../utils/signerClient.js';
 import { poolDenominations, poolAccountName, requiredConfirmations, explorerTxUrl } from '../config/networks.js';
-import { parseDecimalToBigInt, bigintToDecimalString, poolNetworkFeeFor } from '../utils/money.js';
+import { parseDecimalToBigInt, bigintToDecimalString, poolNetworkFeeFor, poolSweepGasReserveFor } from '../utils/money.js';
 import { canonicalAmount, amountsEqual, shuffleIds, debitExact, poolTagWindow, poolTagStep, poolUsableTagSlots, isPrivacyExempt, distinctUsers, privacyDelaySec } from '../utils/poolMath.mjs';
 import { encryptField } from '../utils/cryptoField.js';
-import { ledgerBalanceBigInt, lockWalletAccountTx, applyLedgerBalanceDeltaTx, ledgerSignedDeltaBigInt } from '../utils/ledger.js';
+import { ledgerBalanceBigInt, lockWalletAccountTx, writeLedgerEntryTx } from '../utils/ledger.js';
 import { screenAddress } from '../utils/screen.js';
 import { auditLog } from '../utils/audit.js';
 import { isValidAddressForNetwork, normalizeEvmAddress } from '../utils/address.js';
-import { decryptTotpSecret, verifyTotpCode } from '../utils/totp.js';
-import { checkWithdrawalCaps, usdValueScaled } from '../utils/withdrawalCaps.js';
+import { assertStepUpTx, consumeStepUpTx, requireTotpStepUpTx } from '../utils/stepUp.js';
+import { checkWithdrawalCaps, restoreVelocity } from '../utils/withdrawalCaps.js';
 import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '../utils/errors.js';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
 import { STAFF_POOL_PAYOUT_SELECT, STAFF_LIST_NESTED_CAP, serializeMixerBatchForStaff, serializePoolPayoutForStaff, stripForbiddenStaffFields } from '../utils/staffSerializers.js';
 import { normalizeTxHash, solanaCreditRecordedOnSiblingNetwork } from '../utils/txHash.js';
 import { assertNotPlatformOriginatedTransfer } from '../utils/transferOrigin.js';
+import { isActivelyBanned } from '../middleware/auth.js';
 type Actor = { id: string; role: Role };
 const isStaff = (a: Actor) => a.role === Role.ADMIN || a.role === Role.MODERATOR;
 export const POOL_OWNER_ID = '__pool__';
@@ -128,7 +129,6 @@ async function bindPoolDepositAddress(network: any, asset: any, poolAddress: any
     });
 }
 // The mixer/pool is a BUILTIN feature, always enabled (not env-gated).
-function assertMixerEnabled() { }
 function denomOf(network: any, asset: any, amount: any) {
     walletService.assertAssetOnNetwork(network, asset);
     const canon = canonicalAmount(amount);
@@ -136,34 +136,9 @@ function denomOf(network: any, asset: any, amount: any) {
         throw new ValidationError('Amount ' + canon + ' is not a fixed pool denomination for ' + network + '/' + asset + ' (allowed: ' + poolDenominations(network, asset).join(', ') + ')');
     return canon;
 }
-/** TOTP step-up verify WITHOUT consuming (mirror of escrow.assertStepUpTx;
- *  duplicated here because escrow.service statically imports this module). */
-async function assertStepUpTx(tx: any, userId: any, code: any, required: any, message: any) {
-    const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { totpEnabledAt: true, totpSecretEnc: true, totpLastStep: true } });
-    const must = required || Boolean(user.totpEnabledAt);
-    if (!must)
-        return { lastStep: user.totpLastStep, step: null };
-    if (!user.totpEnabledAt || !user.totpSecretEnc)
-        throw new ValidationError('Authenticator app (TOTP) must be enabled before this action - enable two-factor authentication in your account settings');
-    if (!code)
-        throw new ValidationError(message + ': a fresh authenticator code is required');
-    const match = verifyTotpCode(decryptTotpSecret(user.totpSecretEnc), code, user.totpLastStep);
-    if (!match.matched || match.step === null)
-        throw new ValidationError(message + ': invalid or previously used authenticator code');
-    return { lastStep: user.totpLastStep, step: match.step };
-}
-async function consumeStepUpTx(tx: any, userId: any, totp: any) {
-    if (totp.step === null)
-        return;
-    const consumed = await tx.user.updateMany({ where: { id: userId, totpLastStep: totp.lastStep }, data: { totpLastStep: totp.step } });
-    if (consumed.count === 0)
-        throw new ConflictError('Authenticator code was used concurrently; request a new code');
-}
 async function ledgerTx(tx: any, a: any) {
-    const entry = await tx.escrowLedgerEntry.create({ data: { userId: a.userId, entryType: a.type, account: a.account, counterAccount: a.counter, amount: new Prisma.Decimal(a.amount), asset: a.asset, network: a.network, txRef: a.txRef, idempotencyKey: a.idem, memo: a.memo } });
-    // Same-transaction balance table update (O(1) reads; never drifts).
-    await applyLedgerBalanceDeltaTx(tx, { account: a.account, asset: a.asset, network: a.network, signedDeltaBig: ledgerSignedDeltaBigInt(a.type, a.amount) });
-    return entry;
+    // Shared writer: ledger row + balance table update in the same transaction.
+    return writeLedgerEntryTx(tx, a);
 }
 /**
  * Notes belonging to a still-open mixed withdrawal are RESERVED for that
@@ -220,6 +195,27 @@ export async function poolFundDebitBigInt(client: any, note: { id: string; userI
     }
     return denom + poolNetworkFeeFor(note.asset, process.env);
 }
+/**
+ * Sweep gas reserve recorded on the original debit row memo at entry
+ * (sweepGasReserve=<decimal>). The sweep sends debit - reserved gas, so the
+ * reserved portion stays on the user's custodial address to pay the sweep's
+ * own chain fee. Legacy/fixture notes without the marker return 0n (the
+ * sweep then sends the full debit, preserving old behaviour).
+ */
+export async function poolFundGasReserveBigInt(client: any, note: { id: string; userId: string; denomination: any; asset: string }): Promise<bigint> {
+    const row = await client.escrowLedgerEntry.findFirst({
+        where: { userId: note.userId, account: 'user:' + note.userId + ':available', txRef: note.id, entryType: LedgerEntryType.WITHDRAWAL },
+        orderBy: { createdAt: 'asc' }, select: { amount: true, memo: true },
+    }).catch(() => null);
+    const m = /sweepGasReserve=(\d+(?:\.\d+)?)/.exec(String(row?.memo ?? ''));
+    if (!m) return 0n;
+    try {
+        const v = parseDecimalToBigInt(m[1]!);
+        const amount = parseDecimalToBigInt(row.amount.toString());
+        return v >= 0n && v < amount ? v : 0n;
+    }
+    catch { return 0n; }
+}
 export function poolNoteCreateData(a: any, id?: string) {
     const commitmentHash = 'poolcommit:' + createHash('sha256').update(['pool-note', a.network, a.asset, a.denom, randomUUID(), randomBytes(16).toString('hex')].join(':')).digest('hex');
     const auditEnc = encryptField(JSON.stringify({ userId: a.userId, source: a.source, depositIntentId: a.depositIntentId ?? null, txHash: a.txHash ?? null, fundKey: a.fundKey ?? null }));
@@ -247,9 +243,10 @@ export async function creditPoolDepositTx(tx: any, a: any) {
     // Canonical hash only: callers pass VerifiedTx.txHash, and this re-normalisation
     // keeps the pool-deposit idempotency key identical for case variants regardless.
     a = { ...a, txHash: normalizeTxHash(a.network, a.txHash) };
+    const outIdx = typeof a.outputIndex === 'number' && Number.isInteger(a.outputIndex) && a.outputIndex >= 0 ? a.outputIndex : 0;
     const intentRow = await tx.depositIntent.findUnique({ where: { id: a.intentId }, select: { status: true, denomination: true, expectedAmount: true, kind: true, network: true, asset: true } });
-    if (!intentRow || (intentRow.status !== DepositStatus.PENDING && intentRow.status !== DepositStatus.CONFIRMING))
-        throw new ValidationError('Deposit intent is not creditable (status ' + (intentRow?.status ?? 'missing') + '); expected PENDING or CONFIRMING');
+    if (!intentRow)
+        throw new ValidationError('Deposit intent is not creditable (status missing); expected PENDING or CONFIRMING');
     if (intentRow.kind !== 'POOL' || intentRow.network !== a.network || intentRow.asset !== a.asset)
         throw new ValidationError('Pool deposit intent mismatch (kind/network/asset)');
     // Defence in depth: the minted denomination is the intent's OWN stored
@@ -268,30 +265,34 @@ export async function creditPoolDepositTx(tx: any, a: any) {
     // a tx broadcast by the platform signer is an internal sweep/payout and can
     // never mint a pool note.
     await assertNotPlatformOriginatedTransfer(tx, { network: a.network, txHash: a.txHash });
-    // ONE uniqueness key per on-chain transfer, shared with top-up/order
-    // credits ('deposit:<network>:<txHash>'). Legacy 'pool-deposit:' rows from
-    // before the unification are still honoured to prevent a second credit.
+    // ONE uniqueness key per on-chain output, shared with top-up/order credits:
+    // vout 0 keeps the legacy 'deposit:<network>:<txHash>' key so pre-upgrade rows
+    // still match (plus legacy 'pool-deposit:' rows); other vouts of one batched
+    // tx use 'deposit:<network>:<txHash>:<outputIndex>' so two tagged pool
+    // deposits in a single exchange payout can both mint their own note.
     const existing = await tx.escrowLedgerEntry.findFirst({
-        where: { idempotencyKey: { in: ['deposit:' + a.network + ':' + a.txHash, 'pool-deposit:' + a.network + ':' + a.txHash] } },
+        where: { idempotencyKey: { in: outIdx === 0 ? ['deposit:' + a.network + ':' + a.txHash, 'pool-deposit:' + a.network + ':' + a.txHash] : ['deposit:' + a.network + ':' + a.txHash + ':' + outIdx] } },
         select: { id: true },
     });
     if (existing)
         return { duplicate: true };
+    if (intentRow.status !== DepositStatus.PENDING && intentRow.status !== DepositStatus.CONFIRMING)
+        throw new ValidationError('Deposit intent is not creditable (status ' + intentRow.status + '); expected PENDING or CONFIRMING');
     // Mint-side double-credit guard (defence in depth, independent of callers):
     // SOLANA/SOLANA_DEVNET share signatures, so refuse when this signature
     // already credited (either prefix) on the sibling network.
-    if (await solanaCreditRecordedOnSiblingNetwork(tx, a.network, a.txHash))
+    if (await solanaCreditRecordedOnSiblingNetwork(tx, a.network, a.txHash, outIdx))
         return { duplicate: true };
     const account = poolAccountName(a.network, a.asset, denom);
     await claimBucket(tx, account);
-    await ledgerTx(tx, { userId: a.userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'deposit:' + a.txHash, amount: denom, asset: a.asset, network: a.network, txRef: a.txHash, idem: 'deposit:' + a.network + ':' + a.txHash, memo: 'pool deposit credit (fixed denomination)' });
+    const baseIdem = { idem: 'deposit:' + a.network + ':' + a.txHash };
+    await ledgerTx(tx, { userId: a.userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'deposit:' + a.txHash, amount: denom, asset: a.asset, network: a.network, txRef: a.txHash, idem: outIdx === 0 ? baseIdem.idem : baseIdem.idem + ':' + outIdx, memo: 'pool deposit credit (fixed denomination)' });
     const note = await mintPoolNoteTx(tx, { userId: a.userId, network: a.network, asset: a.asset, denom, source: 'deposit', depositIntentId: a.intentId, txHash: a.txHash });
-    await tx.depositIntent.update({ where: { id: a.intentId }, data: { status: DepositStatus.CREDITED, receivedAmount: new Prisma.Decimal(denom), txHash: a.txHash, confirmations: a.confirmations, requiredConfirmations: requiredConfirmations(a.network), explorerUrl: explorerTxUrl(a.network, a.txHash), creditedAt: new Date() } });
+    await tx.depositIntent.update({ where: { id: a.intentId }, data: { status: DepositStatus.CREDITED, receivedAmount: new Prisma.Decimal(denom), txHash: a.txHash, outputIndex: outIdx, confirmations: a.confirmations, requiredConfirmations: requiredConfirmations(a.network), explorerUrl: explorerTxUrl(a.network, a.txHash), creditedAt: new Date() } });
     return { credited: true, noteId: note.id, denomination: denom };
 }
 export class PoolService {
     async depositIntent(userId: string, network: Network, asset: AssetCode, denomination: string, privacyMode: any) {
-        assertMixerEnabled();
         const denom = denomOf(network, asset, denomination);
         const priv = await getPrivacySettings(userId, network, asset);
         const usePrivacy = (privacyMode ?? priv.enabled) && !priv.exempt;
@@ -388,7 +389,6 @@ export class PoolService {
         return { poolAddress, depositAddress: poolAddress, intentId: intent.id, network, asset, denomination: denom, exactAmount, networkFee: bigintToDecimalString(feeBig), kind: 'POOL', privacyMode: usePrivacy, derivationIndex: poolIndex };
     }
     async fundFromBalance(userId: string, input: any) {
-        assertMixerEnabled();
         const denom = denomOf(input.network, input.asset, input.denomination);
         const account = poolAccountName(input.network, input.asset, denom);
         // Phase 1 (DB claim): debit the user's spendable balance and mint the
@@ -416,12 +416,22 @@ export class PoolService {
             const denomBig = parseDecimalToBigInt(denom);
             const feeBig = poolNetworkFeeFor(input.asset, process.env);
             const totalBig = denomBig + feeBig;
+            // Reserve the sweep's chain gas UP FRONT: the sweep broadcasts from
+            // the user's custodial address, which pays the chain fee on top of
+            // the swept amount. Without this reserve the ledger debit could
+            // consume the whole address balance and the sweep could never land,
+            // leaving an unbacked balance. The reserve is debited here (so it
+            // cannot be spent elsewhere) and left on the address by the sweep.
+            const sweepGasBig = poolSweepGasReserveFor(input.asset, process.env);
+            const totalDebitBig = totalBig + sweepGasBig;
             const bal = await walletBalanceTx(tx, userId, input.network, input.asset);
             if (bal < totalBig)
                 throw new ValidationError('Insufficient balance: have ' + bigintToDecimalString(bal) + ' need ' + bigintToDecimalString(totalBig) + ' (' + denom + ' ' + input.asset + ' denomination + ' + bigintToDecimalString(feeBig) + ' ' + input.asset + ' network fee)');
+            if (bal < totalDebitBig)
+                throw new ValidationError('Insufficient balance for sweep gas reserve: have ' + bigintToDecimalString(bal) + ' need ' + bigintToDecimalString(totalDebitBig) + ' (' + denom + ' ' + input.asset + ' denomination + ' + bigintToDecimalString(feeBig) + ' ' + input.asset + ' network fee + ' + bigintToDecimalString(sweepGasBig) + ' ' + input.asset + ' sweep gas reserve)');
             await claimBucket(tx, account);
             const note = await mintPoolNoteTx(tx, { userId, network: input.network, asset: input.asset, denom, source: 'balance', fundKey: input.idempotencyKey, noteStatus: 'SWEEPING' });
-            await ledgerTx(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'pool-note:' + note.id, amount: bigintToDecimalString(totalBig), asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund:' + input.idempotencyKey, memo: 'balance to pool note (denomination + explicit network fee; claim before sweep, note SWEEPING until coins reach pool hot wallet)' });
+            await ledgerTx(tx, { userId, type: LedgerEntryType.WITHDRAWAL, account: 'user:' + userId + ':available', counter: 'pool-note:' + note.id, amount: bigintToDecimalString(totalDebitBig), asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund:' + input.idempotencyKey, memo: 'balance to pool note (denomination + explicit network fee + sweep gas reserve; claim before sweep, note SWEEPING until coins reach pool hot wallet) sweepGasReserve=' + bigintToDecimalString(sweepGasBig) });
             await ledgerTx(tx, { userId, type: LedgerEntryType.DEPOSIT_CREDIT, account, counter: 'user:' + userId + ':available', amount: denom, asset: input.asset, network: input.network, txRef: note.id, idem: 'pool-fund-credit:' + input.idempotencyKey, memo: 'pool credit from user balance (pending on-chain sweep user->pool; network fee retained by pool hot wallet for payout gas)' });
             return { duplicate: false, note };
         });
@@ -473,15 +483,19 @@ export class PoolService {
         const poolAddress = await walletService.providerRef.deriveAddress(POOL_OWNER_ID, note0.network, note0.asset, poolIndex);
         // Full-value sweep: the note was funded with denomination + explicit
         // network fee (debited from the user at entry), and the sweep moves
-        // EXACTLY that amount to the pool hot wallet. The hot wallet therefore
-        // receives at least the full denomination per note (plus the fee that
-        // funds the payout's gas), so pooled principal is never reduced by a
-        // hidden reserve. The sweep's own chain fee is paid by the sender
-        // (user deposit address) on top of the amount, as for any native send.
+        // denomination + fee to the pool hot wallet. The sweep's own chain fee
+        // is paid by the sender (user deposit address) on top of the amount,
+        // so the gas reserve debited at entry is NOT swept: it stays on the
+        // user address as the sweep gas budget (the original debit row memo
+        // records sweepGasReserve=<amount>). The hot wallet therefore receives
+        // the full denomination + fee per note, so pooled principal is never
+        // reduced by a hidden reserve.
         const sweepBig = await poolFundDebitBigInt(prisma, { id: note0.id, userId: note0.userId, denomination: note0.denomination, asset: note0.asset });
-        if (sweepBig <= 0n)
+        const sweepGasBig = await poolFundGasReserveBigInt(prisma, { id: note0.id, userId: note0.userId, denomination: note0.denomination, asset: note0.asset });
+        const sweepSendBig = sweepBig - sweepGasBig;
+        if (sweepSendBig <= 0n)
             throw new ValidationError('Pool note ' + note0.id + ' has a non-positive sweep amount; refusing to broadcast');
-        const amount = bigintToDecimalString(sweepBig);
+        const amount = bigintToDecimalString(sweepSendBig);
         let txHash;
         try {
             const sent = await walletService.providerRef.send({
@@ -554,7 +568,6 @@ export class PoolService {
         });
     }
     async myNotes(userId: string, page: number = 1, limit: number = 20) {
-        assertMixerEnabled();
         const { skip, take } = getPagination(page, limit);
         const where = { userId, status: 'UNSPENT' as const };
         // Selective select: publicNote consumes only these columns — auditEnc
@@ -576,7 +589,6 @@ export class PoolService {
         return { notes: notes.map(publicNote), poolStats: stats, meta: buildPaginatedResponse(notes, total, page, limit).meta };
     }
     async withdraw(userId: string, input: any) {
-        assertMixerEnabled();
         const denom = denomOf(input.network, input.asset, input.denomination);
         if (!isValidAddressForNetwork(input.network, input.toAddress))
             throw new ValidationError('Invalid destination address for ' + input.network);
@@ -586,7 +598,7 @@ export class PoolService {
         // the authenticate middleware), then inside the tx TOTP step-up and the
         // USD-denominated velocity caps with tally booking.
         const userRow = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { isBanned: true, bannedUntil: true } });
-        if (userRow.isBanned || (userRow.bannedUntil && userRow.bannedUntil > new Date()))
+        if (isActivelyBanned(userRow))
             throw new ForbiddenError('Account is banned');
         // Privacy mode (exit side only): destination must be a DIFFERENT address
         // than the shared pool address and the user's own deposit address.
@@ -677,7 +689,6 @@ export class PoolService {
         return result;
     }
     async myPayout(id: any, userId: string) {
-        assertMixerEnabled();
         const p = await prisma.poolPayout.findUnique({ where: { id } });
         if (!p || p.userId !== userId)
             throw new NotFoundError('Pool withdrawal not found');
@@ -725,7 +736,6 @@ export class PoolService {
         return this.settleEpoch({ id: 'system', role: Role.ADMIN }, network, asset, false);
     }
     async settleEpoch(actor: Actor, network: Network, asset: AssetCode, force: any = false, totpCode?: any) {
-        assertMixerEnabled();
         walletService.assertAssetOnNetwork(network, asset);
         if (actor.id !== 'system' && !isStaff(actor))
             throw new ForbiddenError('Staff only');
@@ -753,17 +763,11 @@ export class PoolService {
                 // Mandatory staff TOTP for ANY manual epoch settle (force or ready):
                 // fails closed if the staff actor has not enrolled TOTP. The system
                 // timer sweep (actor 'system') is the only exempt caller.
-                const u = await tx.user.findUniqueOrThrow({ where: { id: actor.id }, select: { totpEnabledAt: true, totpSecretEnc: true, totpLastStep: true } });
-                if (!u.totpEnabledAt || !u.totpSecretEnc)
-                    throw new ValidationError('Staff TOTP must be enabled before settling a mixer epoch');
-                if (!totpCode)
-                    throw new ValidationError('A fresh authenticator code is required to settle a mixer epoch');
-                const check = verifyTotpCode(decryptTotpSecret(u.totpSecretEnc), totpCode, u.totpLastStep);
-                if (!check.matched || check.step === null)
-                    throw new ValidationError('Invalid or previously used authenticator code');
-                const consumed = await tx.user.updateMany({ where: { id: actor.id, totpLastStep: u.totpLastStep }, data: { totpLastStep: check.step } });
-                if (consumed.count === 0)
-                    throw new ConflictError('Authenticator code was used concurrently; request a new code');
+                await requireTotpStepUpTx(tx, actor.id, totpCode, {
+                    notEnabled: 'Staff TOTP must be enabled before settling a mixer epoch',
+                    missingCode: 'A fresh authenticator code is required to settle a mixer epoch',
+                    invalidCode: 'Invalid or previously used authenticator code',
+                });
             }
             const now = new Date();
             const queued = await tx.poolPayout.findMany({ where: { network, asset, status: 'QUEUED', OR: [{ notBeforeAt: null }, { notBeforeAt: { lte: now } }] }, orderBy: { queuedAt: 'asc' }, take: 1000 });
@@ -773,18 +777,32 @@ export class PoolService {
             const order = shuffleIds(queued.map((p) => p.id), seed);
             let total = 0n;
             const byId = new Map(queued.map((p) => [p.id, p]));
-            for (const pid of order) {
-                const upd = await tx.poolPayout.updateMany({ where: { id: pid, status: 'QUEUED' }, data: { status: 'BROADCAST', batchId: batch.id, broadcastAt: new Date() } });
-                if (upd.count === 0)
-                    throw new ConflictError('Payout ' + pid + ' claimed concurrently');
-                total += parseDecimalToBigInt(byId.get(pid)!.denomination.toString());
-            }
+            for (const pid of order) total += parseDecimalToBigInt(byId.get(pid)!.denomination.toString());
+            // One atomic claim for the whole epoch instead of up to 1,000
+            // sequential updates: a large queue no longer exceeds Prisma's
+            // 5-second interactive-transaction default. Any concurrent claim
+            // makes the count differ and rolls the whole epoch back.
+            const upd = await tx.poolPayout.updateMany({
+                where: { id: { in: order }, status: 'QUEUED', OR: [{ notBeforeAt: null }, { notBeforeAt: { lte: now } }] },
+                data: { status: 'BROADCAST', batchId: batch.id, broadcastAt: new Date() },
+            });
+            if (upd.count !== order.length)
+                throw new ConflictError('Pool payouts were claimed concurrently; epoch rolled back');
             await tx.mixerBatch.update({ where: { id: batch.id }, data: { status: 'CLOSED', totalAmount: new Prisma.Decimal(bigintToDecimalString(total)), itemCount: order.length } });
             return { batchId: batch.id, order, total: bigintToDecimalString(total) };
-        });
+        }, { timeout: 15_000 });
         const { jobService: jm } = await import('./job.service.js');
-        for (const pid of claimed.order)
+        const enqueuePayout = async (pid: string) => {
             await jm.enqueue('BROADCAST_POOL_PAYOUT', { payoutId: pid, network }, 'pool-payout:' + pid);
+        };
+        // Kick off BullMQ lazily on the first row, then fan out in bounded
+        // batches: 1,000 sequential DB+queue round-trips would keep the staff
+        // request open long after the epoch transaction committed.
+        if (claimed.order.length) {
+            await enqueuePayout(claimed.order[0]!);
+            for (let i = 1; i < claimed.order.length; i += 25)
+                await Promise.all(claimed.order.slice(i, i + 25).map((pid) => enqueuePayout(pid)));
+        }
         // Selective select + staff serialization. The claim above is bounded
         // (take:1000), so take:1000 here returns every payout just settled —
         // and moderators no longer receive shuffleSeed/full toAddresses via
@@ -796,7 +814,6 @@ export class PoolService {
      * at STAFF_LIST_NESTED_CAP with a truncation flag (full members via
      * listEpochPayouts). shuffleSeed is admin-only (serializer). */
     async listEpochs(actor: any, page: number = 1, limit: number = 20) {
-        assertMixerEnabled();
         if (!isStaff(actor)) throw new ForbiddenError('Staff only');
         const { skip, take } = getPagination(page, limit);
         const [rows, total] = await Promise.all([
@@ -808,7 +825,6 @@ export class PoolService {
     }
     /** One epoch's payouts, paginated (the list view only previews them). */
     async listEpochPayouts(actor: any, epochId: string, page: number, limit: number) {
-        assertMixerEnabled();
         if (!isStaff(actor)) throw new ForbiddenError('Staff only');
         const batch = await prisma.mixerBatch.findUnique({ where: { id: epochId }, select: { id: true } });
         if (!batch) throw new NotFoundError('Mixer epoch not found');
@@ -925,6 +941,15 @@ export class PoolService {
             }
             catch {
                 out.unknown++;
+            }
+            finally {
+                // Rotate unresolved rows behind the grace cutoff so the oldest
+                // unknown payouts cannot fill every fixed batch and starve
+                // newer BROADCAST payouts from reconciliation.
+                try {
+                    await prisma.poolPayout.updateMany({ where: { id: p.id, status: 'BROADCAST' }, data: { updatedAt: new Date() } });
+                }
+                catch { /* best-effort rotation */ }
             }
         }
         return out;
@@ -1172,8 +1197,12 @@ export class PoolService {
      * already books the exact inverse pair per part:
      *   ESCROW_REFUND user available (pool-fund-reversal:<noteId>)  and
      *   REVERSAL pool account       (pool-fund-credit-reversal:<noteId>).
-     * So on entry failure we FAIL every remaining SWEEPING/SPENT-unsent note
-     * through that same per-note routine and then flip the parent FAILED.
+     * So on entry failure we FAIL every remaining SWEEPING note through that
+     * same per-note routine and then flip the parent FAILED. Notes whose
+     * sweep already landed (UNSPENT) are NOT refunded to address balance:
+     * their coins are in the pool hot wallet and the UNSPENT pool note stays
+     * spendable (crediting available would be unbacked and double-count the
+     * note). SPENT notes are settled through failPayout/settleMixedWithdrawal.
      * The parent gets NO additional full-amount ledger entry -- that would
      * double-credit the parts the notes already restored. Net: every part
      * ends exactly restored, pool balances never go negative.
@@ -1194,37 +1223,12 @@ export class PoolService {
             if (note.status === 'SWEEP_FAILED' || note.status === 'SWEEPING') {
                 await this.failSweepWithReversal(nid, reason).catch(() => undefined);
             }
-            else if (note.status === 'UNSPENT') {
-                // Sweep landed but we are aborting entry: coins are in the pool hot
-                // wallet with no payout. Restore the user via the same inverse pair
-                // failSweepWithReversal would book (it refuses UNSPENT notes, so do
-                // it here, idempotently) and park the note SWEEP_FAILED. The
-                // REVERSAL offsets the pool account, keeping pool balances >= 0;
-                // the physical coins left in the hot wallet are an operator item.
-                await prisma.$transaction(async (tx) => {
-                    const cur = await tx.poolNote.findUnique({ where: { id: nid } });
-                    if (!cur || cur.status !== 'UNSPENT')
-                        return;
-                    // Claim the note FIRST with a status-conditional update. A
-                    // concurrent /pool/withdraw that already claimed it to SPENT makes
-                    // this update miss (count 0) and the whole reversal rolls back --
-                    // no refund is ever booked for a note that also got a payout.
-                    // (Previously: read UNSPENT, book refund, then overwrite status
-                    // unconditionally -- a withdraw landing in that gap double-spent.)
-                    const claimed = await tx.poolNote.updateMany({ where: { id: nid, status: 'UNSPENT' }, data: { status: 'SWEEP_FAILED' } });
-                    if (claimed.count === 0)
-                        return;
-                    const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-fund-reversal:' + nid } });
-                    if (!already) {
-                        // Restore the full original debit (denomination + explicit
-                        // network fee) for the aborted entry; reverse the pool
-                        // account by the minted denomination only.
-                        const refundBig = await poolFundDebitBigInt(tx, { id: cur.id, userId: cur.userId, denomination: cur.denomination, asset: cur.asset });
-                        await ledgerTx(tx, { userId: cur.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + cur.userId + ':available', counter: 'pool-note:' + nid, amount: bigintToDecimalString(refundBig), asset: cur.asset, network: cur.network, txRef: nid, idem: 'pool-fund-reversal:' + nid, memo: 'mixed withdrawal abort after successful sweep: user debit restored (denomination + network fee; operator to reconcile stranded pool coins): ' + reason.slice(0, 100) });
-                        await ledgerTx(tx, { type: LedgerEntryType.REVERSAL, account: poolAccountName(cur.network, cur.asset, cur.denomination.toString()), counter: 'pool-note:' + nid, amount: cur.denomination.toString(), asset: cur.asset, network: cur.network, txRef: nid, idem: 'pool-fund-credit-reversal:' + nid, memo: 'mixed withdrawal abort: undo pool credit for settled sweep note' });
-                    }
-                });
-            }
+            // UNSPENT notes: the sweep already landed, so the coins are in the
+            // pool hot wallet and the UNSPENT pool note is what backs that part.
+            // Leave the note UNSPENT as a spendable pool note -- NEVER credit
+            // user:<id>:available here (the custodial address no longer holds
+            // those coins, so an address-balance credit would be unbacked and
+            // would double-count against the note).
             // SPENT notes have payouts; if none confirmed/broadcast the payout
             // children are handled by failPayout/settleMixedWithdrawalTx instead.
         }
@@ -1236,17 +1240,8 @@ export class PoolService {
             if (anySent)
                 return;
             const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
-            if (acct) {
-                const { usdValueScaled } = await import('../utils/withdrawalCaps.js');
-                const restoredRaw = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(w.amount.toString());
-                const data: { dailyWithdrawn: Prisma.Decimal; dailyWithdrawnUsd?: Prisma.Decimal } = { dailyWithdrawn: new Prisma.Decimal(restoredRaw > 0n ? bigintToDecimalString(restoredRaw) : '0') };
-                const usd = usdValueScaled(w.asset, w.amount.toString());
-                if (usd != null) {
-                    const restoredUsd = parseDecimalToBigInt(acct.dailyWithdrawnUsd.toString()) - usd;
-                    data.dailyWithdrawnUsd = new Prisma.Decimal(restoredUsd > 0n ? bigintToDecimalString(restoredUsd) : '0');
-                }
-                await tx.walletAccount.update({ where: { id: acct.id }, data: data });
-            }
+            if (acct)
+                await restoreVelocity(tx, acct, w.asset, w.amount.toString());
             await tx.withdrawal.update({ where: { id: withdrawalId }, data: { status: 'FAILED', failureReason: reason.slice(0, 500) } });
             await auditLog(tx, { actorId: 'system', actorRole: 'SYSTEM', action: 'MIXED_WITHDRAWAL_ENTRY_FAILED', entityType: 'Withdrawal', entityId: withdrawalId, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { reason: reason.slice(0, 300) } }).catch(() => undefined);
         });
@@ -1276,16 +1271,8 @@ export class PoolService {
 async function refundFailedStandalonePayoutTx(tx: any, cur: any, reason: string) {
     // 1. Velocity tallies (booked at withdraw request time).
     const acct = await tx.walletAccount.findUnique({ where: { userId: cur.userId } });
-    if (acct) {
-        const restoredRaw = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(cur.denomination.toString());
-        const data: { dailyWithdrawn: Prisma.Decimal; dailyWithdrawnUsd?: Prisma.Decimal } = { dailyWithdrawn: new Prisma.Decimal(restoredRaw > 0n ? bigintToDecimalString(restoredRaw) : '0') };
-        const usd = usdValueScaled(cur.asset, cur.denomination.toString());
-        if (usd != null) {
-            const restoredUsd = parseDecimalToBigInt(acct.dailyWithdrawnUsd.toString()) - usd;
-            data.dailyWithdrawnUsd = new Prisma.Decimal(restoredUsd > 0n ? bigintToDecimalString(restoredUsd) : '0');
-        }
-        await tx.walletAccount.update({ where: { userId: cur.userId }, data });
-    }
+    if (acct)
+        await restoreVelocity(tx, acct, cur.asset, cur.denomination.toString());
     // 2. Give the user their note back -- only if it is still bound to THIS
     //    payout in SPENT state (never resurrect a note that moved on).
     const note = await tx.poolNote.findFirst({ where: { payoutId: cur.id, userId: cur.userId, status: 'SPENT' }, select: { id: true } });
@@ -1331,7 +1318,10 @@ export async function settleMixedWithdrawalTx(tx: any, withdrawalId: any) {
     const w = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
     if (!w || !w.mixed || w.status === 'CONFIRMED' || w.status === 'FAILED' || w.status === 'REJECTED')
         return 'pending';
-    const payouts = await tx.poolPayout.findMany({ where: { withdrawalId }, select: { status: true, txHash: true } });
+    const payouts = await tx.poolPayout.findMany({
+        where: { withdrawalId },
+        select: { id: true, status: true, txHash: true, userId: true, network: true, asset: true, denomination: true },
+    });
     if (!payouts.length || payouts.some((p: { status: string; txHash: string | null }) => p.status !== 'CONFIRMED' && p.status !== 'FAILED'))
         return 'pending';
     const confirmed = payouts.filter((p: { status: string; txHash: string | null }) => p.status === 'CONFIRMED');
@@ -1342,37 +1332,58 @@ export async function settleMixedWithdrawalTx(tx: any, withdrawalId: any) {
         return 'confirmed';
     }
     if (confirmed.length === 0) {
-        // No coins left the pool: reverse the parent debit exactly once and
-        // restore the velocity tallies (raw + USD), mirroring
-        // failWithdrawalWithReversal. Idempotent via withdrawal-reversal:<id>.
-        const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'withdrawal-reversal:' + w.id } });
-        if (!already) {
-            // Restore the FULL original debit: each part debited denomination +
-            // explicit network fee at request time (pool-fund:mixed-withdrawal),
-            // so the refund is the sum of those original debits (fallback:
-            // requested amount when no debit rows exist in a legacy fixture).
-            const noteRows = await tx.poolNote.findMany({ where: { id: { in: w.mixingPoolNoteIds ?? [] } }, select: { id: true, userId: true, denomination: true, asset: true } });
-            let refundBig = 0n;
-            for (const n of noteRows)
-                refundBig += await poolFundDebitBigInt(tx, n);
-            if (refundBig <= 0n)
-                refundBig = parseDecimalToBigInt(w.amount.toString());
-            await ledgerTx(tx, { userId: w.userId, type: LedgerEntryType.ESCROW_REFUND, account: 'user:' + w.userId + ':available', counter: 'withdrawal:' + w.id, amount: bigintToDecimalString(refundBig), asset: w.asset, network: w.network, txRef: w.id, idem: 'withdrawal-reversal:' + w.id, memo: 'mixed withdrawal failure reversal (all pool payouts failed before broadcast; denomination + network fee per part)' });
-            const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
-            if (acct) {
-                const { usdValueScaled } = await import('../utils/withdrawalCaps.js');
-                const restoredRaw = parseDecimalToBigInt(acct.dailyWithdrawn.toString()) - parseDecimalToBigInt(w.amount.toString());
-                const usd = usdValueScaled(w.asset, w.amount.toString());
-                const data: { dailyWithdrawn: Prisma.Decimal; dailyWithdrawnUsd?: Prisma.Decimal } = { dailyWithdrawn: new Prisma.Decimal(restoredRaw > 0n ? bigintToDecimalString(restoredRaw) : '0') };
-                if (usd != null) {
-                    const restoredUsd = parseDecimalToBigInt(acct.dailyWithdrawnUsd.toString()) - usd;
-                    data.dailyWithdrawnUsd = new Prisma.Decimal(restoredUsd > 0n ? bigintToDecimalString(restoredUsd) : '0');
-                }
-                await tx.walletAccount.update({ where: { id: acct.id }, data: data });
+        // All mixed pool payouts failed before broadcast: no coins left the
+        // pool. Each part's swap into a payout claimed an UNSPENT pool note
+        // (SPENT + payoutId) and debited its pool account (pool-spend:<id>).
+        // Restore every note bound to a failed payout to UNSPENT and reverse
+        // that pool-spend debit -- exactly like refundFailedStandalonePayoutTx.
+        // NEVER credit user:<id>:available here: after a landed sweep the pool
+        // note (not the custodial address) backs the user's claim, so an
+        // address-balance refund would double-count the same coins and leave a
+        // credit the sweep address cannot honour.
+        let notesRestored = 0;
+        for (const p of payouts) {
+            const note = await tx.poolNote.findFirst({
+                where: { payoutId: p.id, userId: p.userId, status: 'SPENT' },
+                select: { id: true },
+            });
+            if (!note)
+                continue;
+            const restoredNote = await tx.poolNote.updateMany({
+                where: { id: note.id, payoutId: p.id, status: 'SPENT' },
+                data: { status: 'UNSPENT', payoutId: null, spentAt: null },
+            });
+            if (restoredNote.count !== 1)
+                continue;
+            notesRestored++;
+            const already = await tx.escrowLedgerEntry.findUnique({ where: { idempotencyKey: 'pool-spend-reversal:' + p.id }, select: { id: true } });
+            if (!already) {
+                await ledgerTx(tx, {
+                    type: LedgerEntryType.ESCROW_REFUND,
+                    account: poolAccountName(p.network, p.asset, p.denomination.toString()),
+                    counter: 'pool-payout:' + p.id,
+                    amount: p.denomination.toString(),
+                    asset: p.asset,
+                    network: p.network,
+                    txRef: p.id,
+                    idem: 'pool-spend-reversal:' + p.id,
+                    memo: 'mixed pool payout failed before broadcast: note restored UNSPENT and pool debit reversed',
+                });
             }
         }
-        await tx.withdrawal.update({ where: { id: withdrawalId }, data: { status: 'FAILED', failureReason: 'all mixed pool payouts failed before broadcast' } });
-        await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'MIXED_WITHDRAWAL_FAILED_REVERSED', entityType: 'Withdrawal', entityId: withdrawalId, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { reversed: !already } }).catch(() => undefined);
+        // Flip the parent FAILED exactly once (conditional claim) and restore
+        // the velocity tallies (raw + USD) only for the caller that flipped it;
+        // the per-note restores above are idempotent by note state + key.
+        const claimedW = await tx.withdrawal.updateMany({
+            where: { id: withdrawalId, status: { in: ['PENDING', 'BROADCAST'] } },
+            data: { status: 'FAILED', failureReason: 'all mixed pool payouts failed before broadcast' },
+        });
+        if (claimedW.count === 1) {
+            const acct = await tx.walletAccount.findUnique({ where: { id: w.walletAccountId } });
+            if (acct)
+                await restoreVelocity(tx, acct, w.asset, w.amount.toString());
+            await auditLog(prisma, { actorId: 'system', actorRole: 'SYSTEM', action: 'MIXED_WITHDRAWAL_FAILED_REVERSED', entityType: 'Withdrawal', entityId: withdrawalId, userId: w.userId, amount: w.amount.toString(), asset: w.asset, network: w.network, details: { notesRestored } }).catch(() => undefined);
+        }
         return 'failed';
     }
     // Partial: some confirmed, some failed. Money already left for the

@@ -49,14 +49,9 @@ test('entrypoint never runs db push --accept-data-loss',()=>{
   assert.match(entry,/migrate deploy/);
 });
 test('fee tiers: 1 BTC at $65k snapshot is NOT the 2% tier', async ()=>{
-  const { platformFeeTierBps, tieredFeeAmount } = await import('../src/utils/money.ts').catch(()=>({}));
-  if (platformFeeTierBps) {
-    assert.equal(platformFeeTierBps('65000'), 100); // >= $1000 -> 1%
-    assert.equal(platformFeeTierBps('50'), 200);
-    assert.throws(()=>platformFeeTierBps('0'));
-  } else {
-    // Source-level fallback (money.ts is TS; node test runs compiled copies in Docker build)
-    const money=src('src/utils/money.ts');
-    assert.match(money,/v < 1000n \* SCALE\) return 150/);
-  }
+  const { platformFeeTierBps, tieredFeeAmount } = await import('../src/utils/poolMath.mjs');
+  assert.equal(platformFeeTierBps('65000'), 100); // >= $1000 -> 1%
+  assert.equal(platformFeeTierBps('50'), 200);
+  assert.throws(()=>platformFeeTierBps('0'));
+  assert.equal(tieredFeeAmount('1', '65000'), '0.01');
 });

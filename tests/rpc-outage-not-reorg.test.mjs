@@ -55,21 +55,11 @@ test('generic RPC helpers throw RpcOutageError on non-OK (TRON + JSON-RPC + XMR 
 });
 
 test('reorg sweep + handleReorg classify before reversing (never reverse on outage wording)', () => {
-  const sweep = escrow.slice(escrow.indexOf('async sweepReorgedDeposits'), escrow.indexOf('async handleTopUpReorg'));
+  const sweep = escrow.slice(escrow.indexOf('async sweepReorgedDeposits'), escrow.indexOf('async sweepConfirmingDeposits'));
   assert.match(sweep, /classifyVerifyFailure\(e\)/);
   assert.match(sweep, /never reverse/);
   const reorg = escrow.slice(escrow.indexOf('async handleReorg'), escrow.indexOf('async markFiatSent'));
   assert.match(reorg, /classifyVerifyFailure\(e\) !== 'missing'/);
-});
-
-test('handleTopUpReorg routes through handleReorg (re-verifies, never reverses blind)', () => {
-  const body = escrow.slice(escrow.indexOf('async handleTopUpReorg'), escrow.indexOf('async sweepConfirmingDeposits'));
-  assert.match(body, /this\.handleReorg\('', intent\.txHash \?\? txHash\)/);
-  assert.match(body, /intent\.orderId/);
-  // The old body wrote a REVERSAL directly with no chain re-verification:
-  // an RPC outage anywhere upstream would have reversed a real top-up.
-  assert.doesNotMatch(body, /LedgerEntryType\.REVERSAL/);
-  assert.doesNotMatch(body, /status: DepositStatus\.REORGED/);
 });
 
 test('classifier: HTTP/transport wording wins over "not found" substrings', () => {

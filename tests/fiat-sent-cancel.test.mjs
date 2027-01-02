@@ -26,10 +26,10 @@ test('cancel refund now only applies from CRYPTO_LOCKED', () => {
   assert.ok(!cancelBlock.includes('OrderStatus.FIAT_SENT) ? (order.lockedAmount'));
 });
 
-test('dispute remains the only escape from FIAT_SENT besides release/auto-release', () => {
+test('dispute remains the only escape from FIAT_SENT besides seller-confirmed release', () => {
   assert.ok(escrowSrc.includes('async openDispute'));
   assert.ok(escrowSrc.includes("throw new ValidationError('Release only from FIAT_SENT')"));
-  assert.match(escrowSrc, /if \(order\.status !== OrderStatus\.FIAT_SENT\)\s*return \{ skipped: true/);
+  assert.ok(!escrowSrc.includes('autoReleaseOrder'), 'timed auto-release entry point is removed');
 });
 
 // Historical flagging migrations were removed with the move to a single

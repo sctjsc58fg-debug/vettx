@@ -48,7 +48,7 @@ test('authorization module binds sends to real records, caps and approvals', () 
   assert.ok(authz.includes('TransactionIsolationLevel.Serializable'));
   assert.ok(authz.includes('consumeAuthorizationAndReserve'));
   assert.ok(authz.includes('verifySendRecord(p, correlationId)'), 'record is re-verified at consumption');
-  assert.ok(authz.includes('checkDailyLimits(p)'), 'fail-fast pre-check at authorize');
+  assert.ok(authz.includes('checkDailyLimits(p, new Date(), correlationId)'), 'fail-fast pre-check at authorize (correlation-scoped)');
   // daily spend table scopes
   assert.ok(authz.includes("'global:' + asset + ':' + day"));
   assert.ok(authz.includes("'user:' + asset + ':' + day + ':' + userId"));
@@ -75,11 +75,58 @@ test('approval signature is Ed25519 over the exact send payload', () => {
 test('new authorization codes are definite no-broadcast everywhere', () => {
   const codes = ['TX_NOT_AUTHORIZED', 'APPROVAL_REQUIRED', 'APPROVAL_INVALID', 'APPROVAL_EXPIRED', 'DAILY_LIMIT_EXCEEDED', 'AUTHORIZATION_REQUIRED', 'AUTHORIZATION_USED', 'AUTHORIZATION_EXPIRED', 'AUTHORIZATION_PAYLOAD_MISMATCH'];
   const idemBlock = idem.slice(idem.indexOf('export const DEFINITE_NO_BROADCAST_CODES'), idem.indexOf('export function isDefiniteNoBroadcastCode'));
+  const shared = read('src/utils/definiteNoBroadcast.ts');
+  const sharedBlock = shared.slice(shared.indexOf('export const DEFINITE_NO_BROADCAST_CODES'), shared.indexOf('export function isDefiniteNoBroadcastError'));
   for (const c of codes) {
     assert.ok(idemBlock.includes("'" + c + "'"), 'signer definite codes include ' + c);
-    assert.ok(wallet.includes("'" + c + "'"), 'wallet.service definite codes include ' + c);
-    assert.ok(discovery.includes("'" + c + "'"), 'discovery definite codes include ' + c);
+    assert.ok(sharedBlock.includes("'" + c + "'"), 'shared API definite codes include ' + c);
   }
+  // Signer keeps its own independent list; the API delegates to the shared pure helper.
+  assert.ok(!idem.includes('utils/definiteNoBroadcast'), 'signer does not depend on API helper');
+  assert.ok(wallet.includes('isDefiniteNoBroadcastError(err)'), 'wallet delegates to shared helper');
+  assert.ok(discovery.includes('isDefiniteNoBroadcastError(err)'), 'discovery delegates to shared helper');
+});
+
+test('approval is re-verified at consumption and the signer owns its tables/credentials', () => {
+  // Consumption re-verifies the persisted Ed25519 proof instead of trusting approvalKeyId.
+  const consume = authz.slice(authz.indexOf('export async function consumeAuthorizationAndReserve'), authz.indexOf('export async function releaseDailySpend'));
+  assert.ok(consume.includes('verifyStoredApproval('), 'approval proof re-verified at consumption');
+  assert.ok(consume.indexOf('verifyStoredApproval(') < consume.indexOf('updateMany('), 'verification happens before the token is consumed');
+  assert.ok(authz.includes('approvalSignature') && authz.includes('approvalIssuedAt') && authz.includes('approvalExpiresAt') && authz.includes('approvalNonce'));
+  assert.ok(authz.includes('no verifiable approval proof'));
+  // signer DB clients: own credentials for signer tables, separate business read client
+  const db = read('src/signer/db.ts');
+  assert.ok(db.includes('SIGNER_DATABASE_URL'));
+  assert.ok(authz.includes("from './db.js'"));
+  assert.ok(authz.includes('signerDb as prisma'));
+  assert.ok(authz.includes('businessDb.withdrawal.findUnique'));
+  assert.ok(idem.includes("from './db.js'"));
+  // compose: one-shot admin db-migrate service + least-privilege roles
+  assert.ok(compose.includes('db-migrate:'));
+  assert.ok(compose.includes('APP_DB_USER'));
+  assert.ok(compose.includes('SIGNER_DB_USER'));
+  assert.ok(compose.includes('SIGNER_DATABASE_URL'));
+  assert.ok(compose.includes('DB_MIGRATION_MODE: skip'));
+  const apiBlock = compose.slice(compose.indexOf('\n  api:'), compose.indexOf('\n  signer-cert-init:'));
+  assert.ok(apiBlock.includes('APP_DB_USER'));
+  assert.ok(!apiBlock.includes('POSTGRES_USER'), 'api never gets admin DB creds');
+  const signerBlock = compose.slice(compose.indexOf('\n  signer:'), compose.indexOf('\n  worker:'));
+  assert.ok(signerBlock.includes('SIGNER_DB_USER'));
+  assert.ok(!signerBlock.includes('POSTGRES_USER'), 'signer never gets admin DB creds');
+  const migrateBlock = compose.slice(compose.indexOf('\n  db-migrate:'), compose.indexOf('\n  redis:'));
+  assert.ok(migrateBlock.includes('POSTGRES_PASSWORD'));
+  assert.ok(migrateBlock.includes('DB_MIGRATION_MODE: migrate'));
+  // role bootstrap revokes signer-table access from the API role
+  const bootstrap = read('scripts/db-bootstrap.mjs');
+  for (const t of ["'SignerAuthorization'", "'SignerDailySpend'", "'SignerBroadcast'"]) assert.ok(bootstrap.includes(t), 'bootstrap covers ' + t);
+  assert.ok(bootstrap.includes('REVOKE ALL ON TABLE'));
+  assert.ok(bootstrap.includes('NOSUPERUSER'));
+  const entrypoint = read('scripts/docker-entrypoint.sh');
+  assert.ok(entrypoint.includes('DB_MIGRATION_MODE'));
+  assert.ok(entrypoint.includes('db-bootstrap.mjs'));
+  // schema carries the persisted approval proof
+  const schema = read('prisma/schema.prisma');
+  for (const f of ['approvalSignature', 'approvalIssuedAt', 'approvalExpiresAt', 'approvalNonce']) assert.ok(schema.includes(f), 'schema stores ' + f);
 });
 
 test('signer mTLS: https listener requires a client cert, startup fails closed', () => {

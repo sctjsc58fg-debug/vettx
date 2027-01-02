@@ -94,7 +94,7 @@ function mtlsRequest(url: string, method: string, headers: Record<string, string
       agent,
       servername: env.SIGNER_TLS_SERVER_NAME || undefined,
       headers: { ...headers, ...(body !== undefined ? { 'Content-Length': Buffer.byteLength(body) } : {}) },
-      timeout: 30_000,
+      timeout: env.SIGNER_HTTP_TIMEOUT_MS,
     }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
@@ -125,7 +125,7 @@ async function signerFetch<T>(path: string, init?: RequestInit): Promise<T> {
       text = r.body;
     } else {
       const res = await fetch(url, {
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(env.SIGNER_HTTP_TIMEOUT_MS),
         method,
         headers,
         ...(bodyText !== undefined ? { body: bodyText } : {}),

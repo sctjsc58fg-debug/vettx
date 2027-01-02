@@ -3,7 +3,7 @@ import { ListingController } from '../controllers/listing.controller.js';
 import { ListingService } from '../services/listing.service.js';
 import { validate } from '../middleware/validate.js';
 import { cuidParamSchema } from '../utils/pagination.js';
-import { authenticate } from '../middleware/auth.js';
+import { authenticate, isActivelyBanned } from '../middleware/auth.js';
 import { createListingSchema, updateListingSchema, listingQuerySchema } from '../validators/listing.js';
 import prisma from '../utils/prisma.js';
 
@@ -21,8 +21,7 @@ async function optionalAuthenticate(request: OptionalAuthRequest): Promise<void>
       select: { id: true, email: true, role: true, isBanned: true, bannedUntil: true },
     });
     if (!user) return;
-    const banned = user.isBanned && (!user.bannedUntil || user.bannedUntil > new Date());
-    if (banned) return;
+    if (isActivelyBanned(user)) return;
     (request as { user?: unknown }).user = { id: user.id, email: user.email, role: user.role };
   } catch {
     // Ignore invalid/expired tokens on public routes.

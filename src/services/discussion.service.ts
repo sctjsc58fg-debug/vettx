@@ -140,18 +140,26 @@ export class DiscussionService {
   async list(orderId: string, actor: Actor, since?: string) {
     const order = await prisma.order.findUnique({where:{id:orderId}}); if(!order) throw new NotFoundError('Order not found');
     const isParty = actor.id===order.buyerId||actor.id===order.sellerId;
-    const isStaff = actor.role==='ADMIN'||actor.role==='MODERATOR';
+    const isAdmin = actor.role==='ADMIN';
+    const isModerator = actor.role==='MODERATOR';
     if(isParty) {
       // A staff member reading their OWN order's chat is ordinary party
-      // access. But if they also hold staff role and a dispute is open, log
-      // it too so staff-party reads are auditable after the fact.
-      if(isStaff) {
+      // access. Log it too so staff-party reads are auditable after the fact.
+      if(isAdmin || isModerator) {
         const discP = await prisma.escrowDiscussion.findUnique({where:{orderId}});
         if(discP && !discP.destroyedAt) await prisma.discussionAccessLog.create({data:{orderId,discussionId:discP.id,moderatorId:actor.id,action:'STAFF_PARTY_READ'}}).catch(()=>undefined);
       }
       return discussionStore.list(orderId, since);
     }
-    if(isStaff) {
+    // ADMIN may read any discussion at any time (every read is audited).
+    if(isAdmin) {
+      const disc = await prisma.escrowDiscussion.findUnique({where:{orderId}});
+      if(!disc) throw new NotFoundError('Discussion not available');
+      await prisma.discussionAccessLog.create({data:{orderId,discussionId:disc.id,moderatorId:actor.id,action:'ADMIN_READ'}});
+      return discussionStore.list(orderId, since);
+    }
+    // MODERATOR may read ONLY discussions tied to an OPEN dispute (break-glass), audited.
+    if(isModerator) {
       const open = await prisma.dispute.findFirst({where:{orderId,status:'OPEN'}});
       const disc = await prisma.escrowDiscussion.findUnique({where:{orderId}});
       if(!open||!disc||disc.destroyedAt||!disc.breakGlassUntil||disc.breakGlassUntil<new Date()) throw new ForbiddenError('Moderator discussion access requires an open dispute (break-glass)');

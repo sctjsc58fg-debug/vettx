@@ -1,0 +1,57 @@
+# Test overlay for the TRON/XMR stub-backed Docker regressions.
+# Adds stub Tron + Monero wallet RPCs and points api/worker/signer at them.
+# No host ports: scenarios run inside the compose network.
+services:
+  tron-stub:
+    image: node:20-alpine
+    command: ["node", "/stub/stub.cjs"]
+    volumes:
+      - ./tests/docker-tron-stub.cjs:/stub/stub.cjs:ro
+      - tron_stubdata:/stubdata
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  xmr-stub:
+    image: node:20-alpine
+    command: ["node", "/stub/stub.cjs"]
+    volumes:
+      - ./tests/docker-xmr-stub.cjs:/stub/stub.cjs:ro
+      # The regression runners only bind tron_stubdata at /data; both stubs
+      # read their scenario files from it.
+      - tron_stubdata:/stubdata
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  api:
+    ports: !reset []
+    environment:
+      # .env.soltest points SIGNER_URL at the host; in compose it is a service.
+      # The scripts talk to the signer over plain HTTP on the compose network.
+      SIGNER_URL: http://signer:8081
+      SIGNER_TLS_ENABLED: "false"
+      TRON_RPC_URL: http://tron-stub:8090
+      XMR_WALLET_RPC_URL: http://xmr-stub:8091
+      # USD withdrawal caps need a parseable price table (the main compose
+      # default carries escaped quotes that JSON.parse rejects).
+      ASSET_USD_PRICES_JSON: '{"BTC":100000,"ETH":3000,"USDT":1,"USDC":1,"SOL":150,"BNB":600,"XRP":0.5,"TRX":0.1,"XMR":160}'
+
+  worker:
+    environment:
+      SIGNER_URL: http://signer:8081
+      SIGNER_TLS_ENABLED: "false"
+      TRON_RPC_URL: http://tron-stub:8090
+      XMR_WALLET_RPC_URL: http://xmr-stub:8091
+      ASSET_USD_PRICES_JSON: '{"BTC":100000,"ETH":3000,"USDT":1,"USDC":1,"SOL":150,"BNB":600,"XRP":0.5,"TRX":0.1,"XMR":160}'
+
+  signer:
+    environment:
+      SIGNER_TLS_ENABLED: "false"
+      TRON_RPC_URL: http://tron-stub:8090
+      XMR_WALLET_RPC_URL: http://xmr-stub:8091
+      ASSET_USD_PRICES_JSON: '{"BTC":100000,"ETH":3000,"USDT":1,"USDC":1,"SOL":150,"BNB":600,"XRP":0.5,"TRX":0.1,"XMR":160}'
+
+volumes:
+  tron_stubdata:
+    name: p2p-marketplace-api_tron_stubdata

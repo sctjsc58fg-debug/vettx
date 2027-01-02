@@ -1,4 +1,4 @@
-import { randomBytes, createHash, timingSafeEqual } from 'crypto';
+import { randomBytes, createHash } from 'crypto';
 
 /** Random token shown to the user; only its SHA-256 hash is ever stored. */
 export function generateSecureToken(bytes = 32): string {
@@ -7,16 +7,6 @@ export function generateSecureToken(bytes = 32): string {
 
 export function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
-}
-
-/** Constant-time comparison for hex hashes. */
-export function tokensMatch(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  try {
-    return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
-  } catch {
-    return false;
-  }
 }
 
 /** Parse a compact duration ("15m" | "1h" | "7d" | "30s") into milliseconds. */

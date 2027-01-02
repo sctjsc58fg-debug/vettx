@@ -251,6 +251,44 @@ async function main() {
   eqBig(await spent(gScope), '0.5', 'approved large send reserved');
   await releaseDailySpend('ETH', 'seller', parseDecimalToBigInt('0.5'), day);
 
+  // ---------- F. approval is re-verified at consumption (DB-forgery resistance) ----------
+  // A non-null approvalKeyId alone must NOT authorize a send, even when the row
+  // is written directly in the database.
+  const forgedMid = await createAuthorization(corrMid, payloadMid);
+  await prisma.signerAuthorization.update({ where: { id: forgedMid.authorizationId }, data: { approvalKeyId: 'k1' } });
+  await expectCode(async () => consumeAuthorizationAndReserve(forgedMid.authorizationId, corrMid, payloadMid), 'APPROVAL_INVALID', 'forged approvalKeyId without signature refused at consumption');
+  eqBig(await spent(gScope), '0', 'forged approval reserved nothing');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const forgedBigRow = await prisma.signerAuthorization.create({
+    data: {
+      correlationId: corrBig, payloadHash: authPayloadHash(corrBig, payloadBig), fromUserId: 'seller', network: 'SEPOLIA' as any, asset: 'ETH' as any,
+      amount: '0.5', toAddress: PAYOUT, fromIndex: 0, approvalKeyId: 'k1', status: 'AUTHORIZED', expiresAt: new Date(Date.now() + 60_000),
+    },
+  });
+  await expectCode(async () => consumeAuthorizationAndReserve(forgedBigRow.id, corrBig, payloadBig), 'APPROVAL_INVALID', 'forged above-threshold authorization refused at consumption');
+  await prisma.signerAuthorization.update({ where: { id: forgedBigRow.id }, data: { approvalSignature: Buffer.from('garbage').toString('base64'), approvalIssuedAt: nowSec, approvalExpiresAt: nowSec + 120, approvalNonce: 'x' } });
+  await expectCode(async () => consumeAuthorizationAndReserve(forgedBigRow.id, corrBig, payloadBig), 'APPROVAL_INVALID', 'forged signature refused at consumption');
+  // Legitimate approval proof at issuance, then tampered in the DB before consumption.
+  const tamperApproval = makeApproval('k1', ed.privateKey, corrBig, payloadBig, nowSec, nowSec + 120, 'nonce-tamper');
+  const tokenTamper = await createAuthorization(corrBig, payloadBig, tamperApproval);
+  const stored = await prisma.signerAuthorization.findUnique({ where: { id: tokenTamper.authorizationId } });
+  assert(!!stored?.approvalSignature && stored.approvalIssuedAt === nowSec && stored.approvalExpiresAt === nowSec + 120, 'approval proof persisted with the authorization');
+  await prisma.signerAuthorization.update({ where: { id: tokenTamper.authorizationId }, data: { approvalSignature: Buffer.from('tampered').toString('base64') } });
+  await expectCode(async () => consumeAuthorizationAndReserve(tokenTamper.authorizationId, corrBig, payloadBig), 'APPROVAL_INVALID', 'tampered stored approval proof refused at consumption');
+  // Strip the approval proof from an approved row entirely.
+  await prisma.signerAuthorization.update({ where: { id: tokenTamper.authorizationId }, data: { approvalSignature: null, approvalIssuedAt: null, approvalExpiresAt: null, approvalNonce: null } });
+  await expectCode(async () => consumeAuthorizationAndReserve(tokenTamper.authorizationId, corrBig, payloadBig), 'APPROVAL_INVALID', 'stripped approval proof refused at consumption');
+  // A forged DB row is not reused as an operator pre-approval either.
+  await expectCode(async () => createAuthorization(corrBig, payloadBig), 'APPROVAL_REQUIRED', 'forged pre-approval row is not reused');
+  eqBig(await spent(gScope), '0', 'refused forged consumptions reserved nothing');
+  // Restore the genuine proof: the approval still works.
+  await prisma.signerAuthorization.update({ where: { id: tokenTamper.authorizationId }, data: { approvalSignature: tamperApproval.signature, approvalIssuedAt: tamperApproval.issuedAt, approvalExpiresAt: tamperApproval.expiresAt, approvalNonce: tamperApproval.nonce ?? null } });
+  await consumeAuthorizationAndReserve(tokenTamper.authorizationId, corrBig, payloadBig);
+  eqBig(await spent(gScope), '0.5', 'verified approval reserved after proof restored');
+  await releaseDailySpend('ETH', 'seller', parseDecimalToBigInt('0.5'), day);
+  // Clean up the forged row so the completed-replay section starts from a clean table.
+  await prisma.signerAuthorization.delete({ where: { id: forgedBigRow.id } });
+
   // completed-broadcast replay: authorize works even when caps would refuse
   const claim = await claimBroadcast(corrBig, payloadBig);
   assert(claim.kind === 'claimed', 'claimBroadcast fresh claim');

@@ -22,14 +22,14 @@ const moneyRate={config:{rateLimit:{hook:'preHandler' as const,max:env.RATE_LIMI
 const setupSchema=z.object({network:z.nativeEnum(Network),asset:z.nativeEnum(AssetCode),amount:z.string().regex(/^\d+(\.\d{1,18})?$/),payoutAddress:z.string().max(128).optional()}).strict();
 const webhookRate={config:{rateLimit:{max:120,timeWindow:'1 minute',keyGenerator:(r:{ip:string})=>r.ip}}};
 // Webhook payload validation (F5): only known topics/fields are enqueued; anything else is stored deduped but never queued.
-const webhookPayloadSchema=z.object({topic:z.enum(['deposit.detected','deposit.reorg']).optional(),orderId:z.string().max(64).optional(),userId:z.string().max(64).optional(),intentId:z.string().max(64).optional(),txHash:z.string().max(256).optional(),network:z.nativeEnum(Network).optional(),asset:z.nativeEnum(AssetCode).optional(),receivedAmount:z.string().regex(/^\d+(\.\d{1,18})?$/).max(64).optional(),confirmations:z.coerce.number().int().min(0).max(100000).optional(),toAddress:z.string().max(256).optional()}).passthrough();
+const webhookPayloadSchema=z.object({topic:z.enum(['deposit.detected','deposit.reorg']).optional(),orderId:z.string().max(64).optional(),userId:z.string().max(64).optional(),intentId:z.string().max(64).optional(),txHash:z.string().max(256).optional(),network:z.nativeEnum(Network).optional(),asset:z.nativeEnum(AssetCode).optional(),receivedAmount:z.string().regex(/^\d+(\.\d{1,18})?$/).max(64).optional(),confirmations:z.coerce.number().int().min(0).max(100000).optional(),toAddress:z.string().max(256).optional(),outputIndex:z.coerce.number().int().min(0).optional()}).passthrough();
 
 export async function escrowRoutes(app:FastifyInstance):Promise<void> {
   const c=new EscrowController();
   app.post('/deposit-address',{preHandler:[authenticate,...([] as never[]),validate(depositAddressSchema)],...escrowRate}, async(req,res)=>{ /*delegate*/ return c.depositAddress(req as never,res as never); });
   app.post('/payout-address',{preHandler:[authenticate,validate(payoutAddressSchema)],...moneyRate}, async(req,res)=>c.payoutAddress(req as never,res as never));
   app.post('/orders/:id/setup',{preHandler:[authenticate,validate(cuidParamSchema, 'params'), validate(setupSchema)],...moneyRate}, async(req,res)=>c.setup(req as never,res as never));
-  app.post('/orders/:id/accept-terms',{preHandler:[authenticate,validate(cuidParamSchema, 'params'), validate(z.object({payoutAddress:z.string().max(128).optional()}).strict())],...moneyRate}, async(req,res)=>c.acceptTerms(req as never,res as never));
+  app.post('/orders/:id/accept-terms',{preHandler:[authenticate,validate(cuidParamSchema, 'params'), validate(z.object({termsHash:z.string().regex(/^[0-9a-f]{64}$/,'termsHash must be the 64-char hex escrow terms hash'),payoutAddress:z.string().max(128).optional()}).strict())],...moneyRate}, async(req,res)=>c.acceptTerms(req as never,res as never));
   // No bank-details routes: the platform never custodies bank/IBAN/fiat
   // details (off-platform exchange; escrow locks crypto until seller confirms).
   app.get('/deposit-intents/:id',{preHandler:[authenticate,validate(cuidParamSchema,'params')]}, async(req,res)=>c.depositIntent(req as never,res as never));
@@ -200,9 +200,9 @@ export async function escrowRoutes(app:FastifyInstance):Promise<void> {
     const ev=await prisma.webhookEvent.upsert({where:{provider_eventId:{provider,eventId}},update:{},create:{provider,eventId,network:(payload.network as Network|undefined),topic:String(payload.topic??''),rawPayload:payload as never,signatureVerified:true}});
     if(ev.status==='PROCESSED'){ return res.status(202).send({success:true,data:{duplicate:true}}); }
     if(payload.topic==='deposit.detected'&&payload.orderId){
-      await jobService.enqueue('PROCESS_DEPOSIT',{eventId,provider,orderId:payload.orderId,txHash:payload.txHash,network:payload.network,asset:payload.asset,receivedAmount:payload.receivedAmount,confirmations:payload.confirmations,toAddress:payload.toAddress});
-    } else if(payload.topic==='deposit.detected'&&payload.userId&&!payload.orderId){ await jobService.enqueue('PROCESS_TOPUP',{eventId,provider,userId:payload.userId,txHash:payload.txHash,network:payload.network,asset:payload.asset,receivedAmount:payload.receivedAmount,confirmations:payload.confirmations,toAddress:payload.toAddress,intentId:payload.intentId}); } else if(payload.topic==='deposit.reorg'&&payload.orderId&&payload.txHash){
-      await jobService.enqueue('HANDLE_REORG',{eventId,provider,orderId:payload.orderId,txHash:payload.txHash});
+      await jobService.enqueue('PROCESS_DEPOSIT',{eventId,provider,orderId:payload.orderId,txHash:payload.txHash,network:payload.network,asset:payload.asset,receivedAmount:payload.receivedAmount,confirmations:payload.confirmations,toAddress:payload.toAddress,outputIndex:payload.outputIndex,intentId:payload.intentId});
+    } else if(payload.topic==='deposit.detected'&&payload.userId&&!payload.orderId){ await jobService.enqueue('PROCESS_TOPUP',{eventId,provider,userId:payload.userId,txHash:payload.txHash,network:payload.network,asset:payload.asset,receivedAmount:payload.receivedAmount,confirmations:payload.confirmations,toAddress:payload.toAddress,intentId:payload.intentId,outputIndex:payload.outputIndex}); } else if(payload.topic==='deposit.reorg'&&(payload.orderId||payload.intentId)&&payload.txHash){
+      await jobService.enqueue('HANDLE_REORG',{eventId,provider,orderId:payload.orderId,intentId:payload.intentId,txHash:payload.txHash});
     }
     // PROCESSED set by job worker after successful credit (crash-safe)
     return res.status(202).send({success:true,data:{accepted:true,eventId}});

@@ -76,22 +76,23 @@ test('address collision refuses a foreign row', () => {
   assert.ok(wallet.includes('winner && winner.userId === userId'));
 });
 
-test('compose defaults auto-release OFF', () => {
-  assert.ok(!compose.includes('AUTO_RELEASE_DEFAULT:-true'));
-  assert.ok(compose.includes('AUTO_RELEASE_DEFAULT:-false'));
+test('auto-release settings and dead auto-release entry points are removed', () => {
+  assert.ok(!compose.includes('AUTO_RELEASE_DEFAULT'));
+  assert.ok(!compose.includes('AUTO_RELEASE_INTERVAL_SEC'));
+  assert.ok(!escrow.includes('autoReleaseOrder'), 'dead auto-release method removed');
+  assert.ok(!job.includes('AUTO_RELEASE_ESCROW'), 'dead auto-release job type removed');
 });
 
 test('auto-release disabled: release only on seller fiat-receipt confirmation', () => {
   assert.ok(!escrow.includes('const armAuto'), 'markFiatSent must never arm a release timer');
   assert.ok(escrow.includes('autoReleaseAt: null') || escrow.includes('autoReleaseAt:null'));
-  assert.ok(escrow.includes('auto-release disabled: escrow releases only when the seller confirms receipt of the fiat'));
   assert.ok(!escrow.includes("action: 'AUTO_RELEASE_ESCROW'"), 'no timed auto-release claim may remain');
 });
 
 test('handleReorg re-reads the chain; sweep exists', () => {
   assert.ok(escrow.includes('stillOnChain: true'));
   assert.ok(escrow.includes('sweepReorgedDeposits'));
-  assert.ok(escrow.includes('handleTopUpReorg'));
+  assert.ok(!escrow.includes('handleTopUpReorg'), 'uncalled top-up reorg wrapper removed');
 });
 
 test('job claim uses SKIP LOCKED; watcher persists cursor + dedupes; TRON watcher exists', () => {

@@ -1,5 +1,5 @@
 // Fixed-denomination pool helpers. No floats. Imported by the service and by node:test.
-const SCALE = 10n ** 18n;
+export const SCALE = 10n ** 18n;
 const CREDIT = new Set(['DEPOSIT_CREDIT', 'ESCROW_RELEASE', 'ESCROW_REFUND']);
 
 export function parseDecimalToBigInt(v) {
@@ -18,6 +18,9 @@ export function bigintToDecimalString(v) {
   const f = (a % SCALE).toString().padStart(18, '0').replace(/0+$/, '');
   return (neg ? '-' : '') + w.toString() + (f ? '.' + f : '');
 }
+export function meetsExpected(received, expected) { return parseDecimalToBigInt(received) >= parseDecimalToBigInt(expected); }
+export function isBelow(received, expected) { return parseDecimalToBigInt(received) < parseDecimalToBigInt(expected); }
+export function feeAmount(amount, bps) { if (bps <= 0) return '0'; const a = parseDecimalToBigInt(amount); return bigintToDecimalString((a * BigInt(bps)) / 10000n); }
 export function canonicalAmount(amount) {
   return bigintToDecimalString(parseDecimalToBigInt(amount));
 }
@@ -51,13 +54,6 @@ export function shuffleIds(ids, seed) {
   return out;
 }
 
-/** In-memory mirror of UPDATE ... WHERE status='UNSPENT'. Exactly one caller wins. */
-export function claimUnspent(note) {
-  if (!note || note.status !== 'UNSPENT') return false;
-  note.status = 'SPENT';
-  return true;
-}
-
 /**
  * Sum both account and counterAccount sides the same way walletBalance does:
  * credit entry types add, every other type subtracts.
@@ -73,29 +69,38 @@ export function ledgerBalance(rows, account) {
   return bal;
 }
 
-/** Platform fee tiers (mirror of src/utils/money.ts platformFeeTierBps). */
+/**
+ * Platform fee on a successful order: tiered 1%-2% by order fiat value.
+ *   fiat value < 100      -> 2.00% (200 bps)
+ *   100 <= fiat value < 1000 -> 1.50% (150 bps)
+ *   fiat value >= 1000    -> 1.00% (100 bps)
+ * FAIL CLOSED on a missing snapshot (never treats the crypto amount as USD).
+ */
 export function platformFeeTierBps(fiatValue) {
-  if (fiatValue == null || String(fiatValue).trim() === '') throw new Error('platformFeeTierBps: fiat value required (missing fiatPriceSnapshot)');
   const v = parseDecimalToBigInt(String(fiatValue));
-  if (v <= 0n) throw new Error('platformFeeTierBps: fiat value must be positive');
+  if (v <= 0n) throw new Error('platformFeeTierBps: fiat value must be positive (missing fiatPriceSnapshot); refusing to guess a USD tier from the crypto amount');
   if (v < 100n * SCALE) return 200;
   if (v < 1000n * SCALE) return 150;
   return 100;
 }
 export function tieredFeeAmount(grossCryptoAmount, fiatValue) {
-  if (fiatValue == null || String(fiatValue).trim() === '') throw new Error('tieredFeeAmount: no fiat value (fiatPriceSnapshot missing); refusing to treat crypto amount as USD');
-  const a = parseDecimalToBigInt(String(grossCryptoAmount));
-  return bigintToDecimalString((a * BigInt(platformFeeTierBps(String(fiatValue)))) / 10000n);
+  if (fiatValue == null || String(fiatValue).trim() === '') {
+    throw new Error('tieredFeeAmount: no fiat value (fiatPriceSnapshot missing on order); refusing to treat the crypto amount as USD');
+  }
+  return feeAmount(String(grossCryptoAmount), platformFeeTierBps(String(fiatValue)));
 }
-/** Gas reserve helpers (mirror of src/utils/money.ts). */
+/** Gas reserve helpers (shared by escrow and pool paths). */
 export function gasReserveFor(asset, envLike) {
   const raw = envLike['GAS_RESERVE_' + asset] ?? envLike['GAS_RESERVE_DEFAULT'] ?? '0';
   try { const v = parseDecimalToBigInt(String(raw)); return v > 0n ? v : 0n; } catch { return 0n; }
 }
+/** Per-part sweep gas reserve. */
+export function sweepGasReserveFor(asset, envLike) { return gasReserveFor(asset, envLike); }
+export function poolSweepGasReserveFor(asset, envLike) { return gasReserveFor(asset, envLike); }
 export function canAffordWithGas(balance, amount, reserve) { return balance >= amount + reserve; }
 export function spendableAfterGas(balance, reserve) { const v = balance - reserve; return v > 0n ? v : 0n; }
 /**
- * Pool network fee (mirror of src/utils/money.ts poolNetworkFeeFor).
+ * Pool network fee.
  * Explicit per-note fee charged on top of the fixed denomination at pool
  * entry; funds the hot wallet's payout gas so payouts always send the FULL
  * denomination. Pool deposits ask for denomination + fee + tag; balance
@@ -247,9 +252,6 @@ export function isPrivacyExempt(network, asset) {
 /** Distinct-user count: two parts from one user count ONCE toward an epoch. */
 export function distinctUsers(userIds) {
   return new Set((userIds ?? []).map((u) => String(u))).size;
-}
-export function epochAnonymityReady(userIds, minDistinct) {
-  return distinctUsers(userIds) >= Math.max(1, Number(minDistinct) || 1);
 }
 /** Random delay in [minSec, maxSec] (inclusive) from a supplied rng in [0,1). */
 export function privacyDelaySec(minSec, maxSec, rng) {

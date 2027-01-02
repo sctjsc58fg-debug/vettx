@@ -1,7 +1,9 @@
 import { Network, AssetCode } from '@prisma/client';
 import { env } from './env.js';
-import { alchemyRpcUrl, isPublicDefaultRpc, quicknodeRpcUrl } from './alchemy.js';
+import { NETWORK_ASSETS, SOLANA_GENESIS_HASHES, rpcProvidersForNetwork, type RpcEnv, type RpcProvider, type RpcProviderName } from '../utils/chainMeta.js';
 import { canonicalAmount, isListedDenomination, poolAccount } from '../utils/poolMath.mjs';
+export { NETWORK_ASSETS, SOLANA_GENESIS_HASHES };
+export type { RpcProviderName, RpcProvider };
 // Fixed pool denominations. Stables reuse the $10/$100/$1000 tier set.
 // Deposits and payouts must match one of these exactly (see pool.service.ts).
 export const POOL_DENOMINATIONS: Record<Network, Partial<Record<AssetCode, readonly string[]>>> = {
@@ -24,21 +26,8 @@ export function isPoolDenomination(network: Network, asset: AssetCode, amount: s
 export function poolAccountName(network: Network, asset: AssetCode, amount: string): string {
   return poolAccount(network, asset, canonicalAmount(amount));
 }
-// NATIVE CURRENCIES ONLY. Token assets (ERC-20/TRC-20/SPL stablecoins etc.) are
-// intentionally unsupported everywhere: deposit detection, sends and the pool all
-// operate on the chain's native asset only. Non-native pairs fail closed with
-// clear UNSUPPORTED/validation errors.
-export const NETWORK_ASSETS: Record<Network, AssetCode[]> = {
-  BITCOIN: [AssetCode.BTC],
-  ETHEREUM: [AssetCode.ETH],
-  SEPOLIA: [AssetCode.ETH],
-  TRON: [AssetCode.TRX],
-  SOLANA: [AssetCode.SOL],
-  SOLANA_DEVNET: [AssetCode.SOL],
-  BSC: [AssetCode.BNB],
-  XRP: [AssetCode.XRP],
-  MONERO: [AssetCode.XMR],
-};
+// NATIVE CURRENCIES ONLY: NETWORK_ASSETS lives in utils/chainMeta.ts and is
+// shared with the signer process (native pairs fail closed when unsupported).
 export function isNativeAsset(network: Network, asset: AssetCode): boolean {
   return NETWORK_ASSETS[network]?.includes(asset) ?? false;
 }
@@ -49,8 +38,6 @@ export function explorerTxUrl(n: Network, txHash: string): string {
   const base: Record<Network,string> = { BITCOIN:'https://mempool.space/tx/', ETHEREUM:'https://etherscan.io/tx/', SEPOLIA:'https://sepolia.etherscan.io/tx/', TRON:'https://tronscan.org/#/transaction/', SOLANA:'https://explorer.solana.com/tx/', SOLANA_DEVNET:'https://explorer.solana.com/tx/', BSC:'https://bscscan.com/tx/', XRP:'https://xrpscan.com/tx/', MONERO:'https://xmrchain.net/tx/' };
   return (base[n]??'') + txHash + (n===Network.SOLANA_DEVNET ? '?cluster=devnet' : n===Network.SOLANA ? '?cluster=mainnet-beta' : '');
 }
-export type RpcProviderName = 'alchemy' | 'quicknode' | 'explicit' | 'public';
-export interface RpcProvider { provider: RpcProviderName; url: string; }
 // Round-robin rotation state (per process). rpcUrlFor() advances the counter
 // on every call so consecutive verifications / watcher ticks / broadcasts
 // alternate between Alchemy and QuickNode (and any explicit pin), spreading
@@ -87,50 +74,20 @@ export function isRpcRateLimitError(e: unknown): boolean {
   const m = String((e as any)?.message ?? e ?? '').toLowerCase();
   return /\b429\b|rate.?limit|too many requests|over capacity|quota|exceeded|-32005|request rate/i.test(m);
 }
-function classifyRpcProvider(url: string | undefined): RpcProviderName {
-  if (!url) return 'public';
-  const lower = url.toLowerCase();
-  if (lower.includes('.g.alchemy.com') || lower.includes('alchemy.com')) return 'alchemy';
-  if (lower.includes('quiknode') || lower.includes('quicknode')) return 'quicknode';
-  return 'explicit';
-}
 /**
  * All configured RPC providers for a network, deduped by URL.
  * SOLANA and SOLANA_DEVNET have SEPARATE RPC URLs: sharing one URL let a
  * single-cluster RPC verify the same signature for both networks. Never fall
- * back to the other network's URL (or CHAIN_RPC_URL): each Solana network
+ * back to the other network's URL: each Solana network
  * only ever sees its own explicit/Alchemy/QuickNode endpoints, and genesis
  * pinning in ChainService/signer is the per-call back-stop.
  * A public-default explicit URL (publicnode / api.*.solana.com / s1.ripple)
  * is kept only as a last-resort provider when no key-backed provider exists.
  */
 export function rpcProvidersFor(n: Network): RpcProvider[] {
-  const explicit = ({ SEPOLIA: env.SEPOLIA_RPC_URL, ETHEREUM: env.ETH_RPC_URL, BSC: env.BSC_RPC_URL, TRON: env.TRON_RPC_URL, BITCOIN: env.BTC_RPC_URL, SOLANA: env.SOLANA_RPC_URL, SOLANA_DEVNET: env.SOLANA_DEVNET_RPC_URL, XRP: env.XRP_RPC_URL, MONERO: env.XMR_RPC_URL } as Record<Network,string|undefined>)[n];
-  const out: RpcProvider[] = [];
-  const add = (provider: RpcProviderName, url: string | undefined) => {
-    const u = (url ?? '').trim();
-    if (!u || out.some((p) => p.url === u)) return;
-    out.push({ provider, url: u });
-  };
-  const alchemy = alchemyRpcUrl(n);
-  const quicknode = quicknodeRpcUrl(n);
-  const explicitIsDefault = isPublicDefaultRpc(explicit);
-  // Key-backed providers first (Alchemy, then QuickNode); an operator-pinned
-  // non-default explicit URL joins the rotation unless RPC_PROVIDER_MODE
-  // pins a single provider. Public defaults are the final fallback.
-  add('alchemy', alchemy);
-  add('quicknode', quicknode);
-  if (explicit && !explicitIsDefault) add(classifyRpcProvider(explicit), explicit);
-  const mode = (env as { RPC_PROVIDER_MODE?: string }).RPC_PROVIDER_MODE ?? 'auto';
-  let filtered = out;
-  if (mode === 'alchemy') filtered = out.filter((p) => p.provider === 'alchemy');
-  else if (mode === 'quicknode') filtered = out.filter((p) => p.provider === 'quicknode');
-  else if (mode === 'explicit') filtered = out.filter((p) => p.provider === 'explicit');
-  if (filtered.length) out.splice(0, out.length, ...filtered);
-  // Public defaults (publicnode / api.*.solana.com) are a LAST RESORT only:
-  // never rotate key-backed providers onto an unkeyed public endpoint.
-  if (!out.length && explicit && explicitIsDefault) add('public', explicit);
-  return out;
+  // Shared pure algorithm (utils/chainMeta.ts) also used by the signer with
+  // its own process.env; public defaults remain a LAST RESORT only.
+  return rpcProvidersForNetwork(n, env as unknown as RpcEnv);
 }
 /** Healthy providers in rotation order starting at the next round-robin slot.
  * Cooled-down providers are skipped unless every provider is cooled (then
@@ -204,9 +161,6 @@ export function confirmingTimeoutMinutes(n: Network): number {
   return Math.max(per, global, env.RECONCILE_STUCK_MINUTES);
 }
 
-export const SOLANA_GENESIS_HASHES: Partial<Record<Network, string>> = {
-  [Network.SOLANA]: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
-  [Network.SOLANA_DEVNET]: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
-};
+// SOLANA_GENESIS_HASHES is defined in utils/chainMeta.ts and re-exported above.
 
 // (Token contract configuration was removed: token assets are unsupported by design.)

@@ -22,12 +22,9 @@
 //    intent creation). FIFO-by-denomination among strangers is NOT safe:
 //    opening an intent is free, so the earliest open intent for a
 //    denomination must never collect another depositor's payment.
-import { parseDecimalToBigInt } from './money.js';
-
+import { amountsEqual } from './poolMath.mjs';
 
 export interface OpenIntentLike { id: string; userId: string; orderId?: string|null; network: string; asset: string; expectedAmount?: unknown; status: string; createdAt?: Date|string; kind?: string|null; expiresAt?: Date|string|null; }
-
-export function amountsEqual(a: string, b: string): boolean { try { return parseDecimalToBigInt(a) === parseDecimalToBigInt(b); } catch { return false; } }
 
 export function matchIncoming(intents: OpenIntentLike[], args: { network: string; asset: string; receivedAmount: string; toAddress: string; addressOwnerUserId: string; intendedOrderId?: string|null }): OpenIntentLike | null {
   const now = Date.now();

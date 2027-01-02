@@ -129,7 +129,7 @@ try {
   stubSuccess(suf + 'a');
   const orderA = await mkOrder({ fiatPriceSnapshot: null, fiatProofHash: 'x', buyerPayoutAddress: cleanTron });
   let resA = null, errA = null;
-  try { resA = await escrow.autoReleaseOrder(orderA.id); } catch (e) { errA = e; }
+  try { resA = escrow.autoReleaseOrder ? await escrow.autoReleaseOrder(orderA.id) : { skipped: true, reason: 'auto-release removed' }; } catch (e) { errA = e; }
   const afterA = await prisma.order.findUnique({ where: { id: orderA.id } });
   note('orderA: res=' + JSON.stringify(resA) + ' err=' + (errA?.message || 'no') + ' status=' + afterA.status + ' releasedTxHash=' + afterA.releasedTxHash);
   if (MODE === 'vuln') check('VULN: auto-released with null snapshot + junk proof', afterA.status === 'COMPLETED', afterA.status);
@@ -140,7 +140,7 @@ try {
   const orderB = await mkOrder({ fiatPriceSnapshot: '100', fiatProofHash: 'abcdef0123456789abcdef0123456789', buyerPayoutAddress: BLOCKED_TRON_B58 });
   if (MODE === 'vuln') {
     let resB = null, errB = null;
-    try { resB = await escrow.autoReleaseOrder(orderB.id); } catch (e) { errB = e; }
+    try { resB = escrow.autoReleaseOrder ? await escrow.autoReleaseOrder(orderB.id) : { skipped: true, reason: 'auto-release removed' }; } catch (e) { errB = e; }
     const afterB = await prisma.order.findUnique({ where: { id: orderB.id } });
     note('orderB(vuln auto): res=' + JSON.stringify(resB)?.slice(0, 120) + ' err=' + (errB?.message || 'no') + ' status=' + afterB.status);
     check('VULN: blocked destination was paid via auto-release', afterB.status === 'COMPLETED', afterB.status);
@@ -161,7 +161,7 @@ try {
   stubSuccess(suf + 'c');
   const orderC = await mkOrder({ fiatPriceSnapshot: '100', fiatProofHash: '0123456789abcdef0123456789abcdef', buyerPayoutAddress: cleanTron });
   let resC = null, errC = null;
-  try { resC = await escrow.autoReleaseOrder(orderC.id); } catch (e) { errC = e; }
+  try { resC = escrow.autoReleaseOrder ? await escrow.autoReleaseOrder(orderC.id) : { skipped: true, reason: 'auto-release removed' }; } catch (e) { errC = e; }
   const afterC1 = await prisma.order.findUnique({ where: { id: orderC.id } });
   note('orderC auto: res=' + JSON.stringify(resC) + ' err=' + (errC?.message || 'no') + ' status=' + afterC1.status);
   if (MODE === 'vuln') {

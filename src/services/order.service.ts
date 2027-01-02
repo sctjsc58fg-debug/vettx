@@ -4,6 +4,20 @@ import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from '.
 import { getPagination, buildPaginatedResponse } from '../utils/pagination.js';
 import type { CreateOrderInput, UpdateOrderStatusInput } from '../validators/order.js';
 import { maskAddress, stripForbiddenStaffFields } from '../utils/staffSerializers.js';
+import { orderTermsHash } from '../utils/escrowTerms.js';
+
+/**
+ * Attach the hash of the currently proposed escrow terms on an ACCEPTED order
+ * that awaits buyer acceptance. The buyer echoes termsHash back to
+ * POST /api/escrow/orders/:id/accept-terms; if the seller re-proposes in the
+ * meantime the hash changes and the stale acceptance is refused.
+ */
+function withTermsHash<T extends { status?: any; escrowNetwork?: any; escrowAsset?: any; expectedCryptoAmount?: any; buyerAgreedAt?: any; listing?: { price?: any; currency?: any } | null }>(order: T): T & { termsHash?: string } {
+  if (order && order.status === OrderStatus.ACCEPTED && order.escrowNetwork && order.escrowAsset && order.expectedCryptoAmount && !order.buyerAgreedAt) {
+    return { ...order, termsHash: orderTermsHash(order, order.listing) };
+  }
+  return order as T & { termsHash?: string };
+}
 
 const orderInclude = {
   listing: { select: { id: true, title: true, price: true, currency: true, images: true, status: true } },
@@ -140,10 +154,11 @@ export class OrderService {
     else where.OR = [{ buyerId: admin.id }, { sellerId: admin.id }];
     if (status) where.status = status;
 
-    const [data, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
       prisma.order.findMany({ where, skip, take, orderBy: { createdAt: 'desc' }, include: orderInclude }),
       prisma.order.count({ where }),
     ]);
+    const data = rows.map((o) => withTermsHash(o));
     return buildPaginatedResponse(data, total, page, limit);
   }
 
@@ -165,8 +180,8 @@ export class OrderService {
     // keys are swept for every role as a backstop.
     if (!isParticipant && actor.role !== Role.ADMIN) {
       const { buyerPayoutAddress, ...rest } = order;
-      return stripForbiddenStaffFields({ ...rest, buyerPayoutAddress: null, buyerPayoutAddressMasked: maskAddress(buyerPayoutAddress) }, actor);
+      return withTermsHash(stripForbiddenStaffFields({ ...rest, buyerPayoutAddress: null, buyerPayoutAddressMasked: maskAddress(buyerPayoutAddress) }, actor));
     }
-    return stripForbiddenStaffFields(order, actor);
+    return withTermsHash(stripForbiddenStaffFields(order, actor));
   }
 }

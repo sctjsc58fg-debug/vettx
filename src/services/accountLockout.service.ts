@@ -37,6 +37,20 @@ function normalizeKey(key: string): string {
   return key.trim().toLowerCase();
 }
 
+/**
+ * Login lockout key: the account key is scoped to the requesting client
+ * (remote IP). An attacker guessing passwords from their own client can only
+ * lock THAT client/account pair -- never the account globally -- so five wrong
+ * passwords can no longer lock out the real user or an admin from elsewhere.
+ * When no client identity is available (direct service calls / tests) the key
+ * degrades to the canonical account key.
+ */
+export function loginLockoutKey(accountKey: string, clientKey?: string | null): string {
+  const base = normalizeKey(accountKey);
+  const client = (clientKey ?? '').trim().toLowerCase();
+  return client ? base + '|client:' + client : base;
+}
+
 function secondsUntil(until: Date, now: Date): number {
   return Math.max(1, Math.ceil((until.getTime() - now.getTime()) / 1000));
 }

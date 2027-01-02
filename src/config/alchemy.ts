@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { AssetCode, Network } from '@prisma/client';
 import { env } from './env.js';
+import { ALCHEMY_RPC_SLUGS, QUICKNODE_RPC_ENV, alchemyRpcUrlFor, isPublicDefaultRpcUrl, quicknodeRpcUrlFor, type RpcEnv } from '../utils/chainMeta.js';
+export { ALCHEMY_RPC_SLUGS, QUICKNODE_RPC_ENV };
 
 /**
  * Alchemy free-tier integration.
@@ -14,13 +16,7 @@ import { env } from './env.js';
  * mint balance.
  */
 
-export const ALCHEMY_RPC_SLUGS: Partial<Record<Network, string>> = {
-  [Network.SEPOLIA]: 'eth-sepolia',
-  [Network.ETHEREUM]: 'eth-mainnet',
-  [Network.BSC]: 'bnb-mainnet',
-  [Network.SOLANA]: 'solana-mainnet',
-  [Network.SOLANA_DEVNET]: 'solana-devnet',
-};
+// ALCHEMY_RPC_SLUGS is defined in utils/chainMeta.ts and re-exported above.
 
 /** Alchemy Notify `network` enum per supported chain. */
 export const ALCHEMY_NOTIFY_NETWORKS: Partial<Record<Network, string>> = {
@@ -233,34 +229,15 @@ export function parseQuickNodeHints(payload: any): Array<{ network: Network; ass
 }
 
 /** Public/default RPC hosts that Alchemy's free tier supersedes when a key is set. */
-const PUBLIC_RPC_HOSTS = new Set([
-  'ethereum-rpc.publicnode.com',
-  'bsc-rpc.publicnode.com',
-  'api.mainnet-beta.solana.com',
-  'api.devnet.solana.com',
-  's1.ripple.com',
-]);
-
 export function isPublicDefaultRpc(url: string | undefined): boolean {
-  if (!url) return true;
-  try { return PUBLIC_RPC_HOSTS.has(new URL(url).hostname); } catch { return true; }
+  return isPublicDefaultRpcUrl(url);
 }
 
 /** QuickNode does not derive RPC URLs from one key: each chain/cluster is its
  * own endpoint (subdomain.quiknode.pro/<token>/). Operators paste the full
  * endpoint URL per chain into QUICKNODE_RPC_URL_<CHAIN>. */
-export const QUICKNODE_RPC_ENV: Partial<Record<Network, string>> = {
-  [Network.ETHEREUM]: 'QUICKNODE_RPC_URL_ETHEREUM',
-  [Network.SEPOLIA]: 'QUICKNODE_RPC_URL_SEPOLIA',
-  [Network.BSC]: 'QUICKNODE_RPC_URL_BSC',
-  [Network.SOLANA]: 'QUICKNODE_RPC_URL_SOLANA',
-  [Network.SOLANA_DEVNET]: 'QUICKNODE_RPC_URL_SOLANA_DEVNET',
-};
 export function quicknodeRpcUrl(n: Network): string | undefined {
-  const field = QUICKNODE_RPC_ENV[n];
-  if (!field) return undefined;
-  const v = String((env as unknown as Record<string, unknown>)[field] ?? '').trim();
-  return v || undefined;
+  return quicknodeRpcUrlFor(n, env as unknown as RpcEnv);
 }
 /** True when a URL points at a QuickNode endpoint (*.quiknode.pro). */
 export function isQuickNodeRpcUrl(url: string | undefined): boolean {
@@ -271,10 +248,7 @@ export function isQuickNodeRpcUrl(url: string | undefined): boolean {
   } catch { return false; }
 }
 export function alchemyRpcUrl(n: Network): string | undefined {
-  const key = env.ALCHEMY_API_KEY;
-  const slug = ALCHEMY_RPC_SLUGS[n];
-  if (!key || !slug) return undefined;
-  return 'https://' + slug + '.g.alchemy.com/v2/' + encodeURIComponent(key);
+  return alchemyRpcUrlFor(n, env as unknown as RpcEnv);
 }
 
 function parseSigningKeys(): Record<string, string> {

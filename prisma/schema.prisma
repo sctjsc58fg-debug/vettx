@@ -332,13 +332,20 @@ model Order {
   autoReleaseAt       DateTime?
   lockedAmount        Decimal? @db.Decimal(36, 18)
   lockedTxHash        String?
+  // Seller re-proposals bump this counter. It is part of the canonical terms
+  // hash (utils/escrowTerms.ts) the buyer must echo back at accept-terms, so
+  // any re-proposal — even with identical values — invalidates an earlier
+  // hash and forces a fresh review of the current terms.
+  escrowTermsVersion  Int      @default(0)
   // Buyer agreement to seller-proposed escrow terms (set only on buyer accept;
   // no deposit intent / lock is possible while null). Snapshot of the terms
   // the buyer agreed to, so later listing edits cannot move the goalposts.
+  // buyerAgreedTermsHash is the exact terms hash the buyer accepted.
   buyerAgreedAt      DateTime?
   buyerAgreedNetwork Network?
   buyerAgreedAsset   AssetCode?
   buyerAgreedAmount  Decimal? @db.Decimal(36, 18)
+  buyerAgreedTermsHash String?
   releasedAt          DateTime?
   releasedTxHash      String?
   reorgFlag           Boolean @default(false)
@@ -479,6 +486,11 @@ model DepositIntent {
   receivedAmount      Decimal? @db.Decimal(36, 18)
   status              DepositStatus @default(PENDING)
   txHash              String?
+  // Chain output (vout / transfer index) within txHash that paid this intent.
+  // Multiple recipients/outputs of one batched tx each get their own intent
+  // row and ledger credit key. Null only on legacy/unsettled intents that
+  // never resolved an output (Postgres treats NULLs as distinct).
+  outputIndex         Int?
   confirmations       Int @default(0)
   requiredConfirmations Int @default(3)
   // TOPUP accepts any amount. POOL accepts one fixed denomination only.
@@ -495,7 +507,8 @@ model DepositIntent {
   @@index([network, asset, status])
   @@index([userId, network, asset, status, createdAt])
   @@index([txHash])
-  @@unique([network, txHash])
+  @@unique([network, txHash, outputIndex])
+  @@index([network, txHash])
 }
 
 model EscrowLedgerEntry {
@@ -897,6 +910,13 @@ model SignerAuthorization {
   toAddress     String
   fromIndex     Int      @default(0)
   approvalKeyId String?
+  // Stored Ed25519 approval proof; the signer re-verifies it against
+  // SIGNER_APPROVER_PUBLIC_KEYS when the authorization is consumed, so a
+  // non-null approvalKeyId alone is never trusted.
+  approvalSignature String?
+  approvalIssuedAt  Int?
+  approvalExpiresAt Int?
+  approvalNonce     String?
   status        SignerAuthorizationStatus @default(AUTHORIZED)
   expiresAt     DateTime
   consumedAt    DateTime?

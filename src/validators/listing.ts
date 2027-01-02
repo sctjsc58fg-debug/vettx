@@ -4,6 +4,20 @@ import { paginationSchema, noControlChars } from '../utils/pagination.js';
 
 const money = z.coerce.number().positive('Price must be positive').max(99999999.99);
 
+/** Listing image URLs must be absolute HTTPS URLs (never http/data/javascript/file). */
+const httpsImageUrl = z
+  .string()
+  .trim()
+  .url('Invalid image URL')
+  .max(2048)
+  .refine((value) => {
+    try {
+      return new URL(value).protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, { message: 'Image URL must use HTTPS' });
+
 /** Users may only create/update listings as DRAFT or ACTIVE. */
 const publishableStatus = z.enum([ListingStatus.DRAFT, ListingStatus.ACTIVE]);
 
@@ -18,7 +32,7 @@ export const createListingSchema = z
     maxAmount: z.coerce.number().positive().optional(),
     categoryId: z.string().cuid('Invalid category id'),
     location: noControlChars.trim().max(200).optional(),
-    images: z.array(z.string().url().max(2048)).max(10).default([]),
+    images: z.array(httpsImageUrl).max(10).default([]),
     status: publishableStatus.default(ListingStatus.DRAFT),
   })
   .strict();
@@ -37,7 +51,7 @@ export const updateListingSchema = z
     maxAmount: z.coerce.number().positive().optional(),
     categoryId: z.string().cuid('Invalid category id').optional(),
     location: noControlChars.trim().max(200).optional(),
-    images: z.array(z.string().url().max(2048)).max(10).optional(),
+    images: z.array(httpsImageUrl).max(10).optional(),
     status: publishableStatus.optional(),
   })
   .strict();

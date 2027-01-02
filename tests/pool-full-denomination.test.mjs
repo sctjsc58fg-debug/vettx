@@ -19,6 +19,7 @@ const escrow = readFileSync(new URL('../src/services/escrow.service.ts', import.
 const pool = readFileSync(new URL('../src/services/pool.service.ts', import.meta.url), 'utf8');
 const tier = readFileSync(new URL('../src/utils/tierMatch.ts', import.meta.url), 'utf8');
 const money = readFileSync(new URL('../src/utils/money.ts', import.meta.url), 'utf8');
+const poolMathSrc = readFileSync(new URL('../src/utils/poolMath.mjs', import.meta.url), 'utf8');
 const compose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
 
 const DENOMS = {
@@ -82,7 +83,11 @@ test('entry paths charge the fee on top and failure reversals restore it', () =>
   // fundFromBalance: needs and debits denom + fee; pool credit is denom only.
   assert.ok(pool.includes('const totalBig = denomBig + feeBig;'));
   assert.ok(pool.includes("if (bal < totalBig)"));
-  assert.ok(pool.includes("amount: bigintToDecimalString(totalBig)"));
+  assert.ok(pool.includes('const totalDebitBig = totalBig + sweepGasBig;'));
+  assert.ok(pool.includes('const sweepGasBig = poolSweepGasReserveFor(input.asset, process.env);'));
+  assert.ok(pool.includes('if (bal < totalDebitBig)'));
+  assert.ok(pool.includes("amount: bigintToDecimalString(totalDebitBig)"));
+  assert.ok(pool.includes('sweepGasReserve='), 'debit row memo records the sweep gas reserve');
   assert.ok(pool.includes("counter: 'pool-note:' + note.id") && pool.includes("amount: denom, asset: input.asset"));
   // mixed withdrawal (escrow.requestWithdrawal): per-part debit denom + fee.
   const req = escrow.split('async requestWithdrawal')[1].split('async handleScanTransfer')[0];
@@ -90,15 +95,25 @@ test('entry paths charge the fee on top and failure reversals restore it', () =>
   assert.ok(req.includes('const totalDebit = amtBig + partsFee;'));
   assert.ok(req.includes('if (_b < totalDebit)'));
   assert.ok(req.includes('const partDebit = bigintToDecimalString(parseDecimalToBigInt(denom) + poolFee);'));
-  assert.ok(req.includes('amount: new Prisma.Decimal(partDebit),'), 'per-part ledger debit includes the network fee');
+  assert.ok(req.includes('const sweepGasPerPart = sweepGasReserveFor(input.asset, process.env);'));
+  assert.ok(req.includes('const totalDebitWithGas = totalDebit + partsGas;'));
+  assert.ok(req.includes('if (_b < totalDebitWithGas)'));
+  assert.ok(req.includes('const partDebitWithGas = bigintToDecimalString(parseDecimalToBigInt(partDebit) + sweepGasPerPart);'));
+  assert.ok(req.includes('amount: new Prisma.Decimal(partDebitWithGas),'), 'per-part ledger debit includes the network fee + sweep gas reserve');
+  assert.ok(req.includes('sweepGasReserve='), 'per-part memo records the sweep gas reserve');
   // sweep failure refund restores the full original debit (denom + fee), reverses pool by denom.
   const fail = pool.slice(pool.indexOf('async failSweepWithReversal'), pool.indexOf('async failSweepWithReversal') + 4000);
   assert.ok(fail.includes('poolFundDebitBigInt(tx,') && fail.includes('bigintToDecimalString(refundBig)'));
   assert.ok(fail.includes("type: LedgerEntryType.REVERSAL") && fail.includes('amount: note.denomination.toString()'));
-  // settleMixedWithdrawalTx all-failed reversal restores the full original debit total.
+  // settleMixedWithdrawalTx all-failed reversal restores notes UNSPENT and
+  // reverses the pool-spend debits — never credits address balance (the pool
+  // note, not the custodial address, backs a landed sweep).
   const settle = pool.slice(pool.indexOf('export async function settleMixedWithdrawalTx'));
-  assert.ok(settle.includes('refundBig += await poolFundDebitBigInt(tx, n);'));
-  assert.ok(settle.includes('amount: bigintToDecimalString(refundBig)'));
+  assert.ok(settle.includes("data: { status: 'UNSPENT', payoutId: null, spentAt: null }"));
+  assert.ok(settle.includes("idem: 'pool-spend-reversal:' + p.id"));
+  assert.ok(settle.includes("counter: 'pool-payout:' + p.id"));
+  assert.ok(!settle.includes("idem: 'withdrawal-reversal:' + w.id"), 'settle no longer credits address balance for mixed failures');
+  assert.ok(!settle.includes('amount: bigintToDecimalString(refundBig)'));
 });
 
 test('pool wallet solvency arithmetic: receives D + fee, pays D + gas per note', () => {
@@ -127,7 +142,8 @@ test('compose defaults are realistic and expose POOL_NETWORK_FEE_* to api/worker
   for (const asset of Object.keys(DEFAULT_POOL_NETWORK_FEES)) {
     assert.ok(compose.includes('POOL_NETWORK_FEE_' + asset + ': ${POOL_NETWORK_FEE_' + asset + ':-' + DEFAULT_POOL_NETWORK_FEES[asset] + '}'), asset + ' compose default matches built-in');
   }
-  assert.ok(money.includes('export function poolNetworkFeeFor') && money.includes('DEFAULT_POOL_NETWORK_FEES'));
+  assert.ok(poolMathSrc.includes('export function poolNetworkFeeFor') && poolMathSrc.includes('DEFAULT_POOL_NETWORK_FEES'));
+  assert.ok(money.includes("from './poolMath.mjs'"), 'money.ts re-exports the single math module');
 });
 
 test('scanner locks escrow for exact-amount order deposits and top-ups cannot consume them', () => {

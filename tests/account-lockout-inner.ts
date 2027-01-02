@@ -69,6 +69,19 @@ async function main() {
   assert(Boolean(okB.accessToken && okB.refreshToken), 'other account can still log in');
   assert(!(await prisma.accountLockout.findUnique({ where: { scope_accountKey: { scope: 'login', accountKey: userB.email } } })), 'other account has no failure row');
 
+  // ---------- 1b. attacker client cannot lock the account for other clients ----------
+  const victim = await mkUser('victim');
+  for (let i = 1; i < policy.maxAttempts; i++) {
+    await expectUnauthorized(() => auth.login({ email: victim.email, password: 'WrongPassword!', clientIp: '203.0.113.7' }), 'attacker wrong #' + i);
+  }
+  await expectLocked(() => auth.login({ email: victim.email, password: 'WrongPassword!', clientIp: '203.0.113.7' }), 'attacker client reaches threshold');
+  await expectLocked(() => auth.login({ email: victim.email, password: pw, clientIp: '203.0.113.7' }), 'attacker client rejected while locked');
+  const victimOk = await auth.login({ email: victim.email, password: pw, clientIp: '198.51.100.9' });
+  assert(Boolean(victimOk.accessToken && victimOk.refreshToken), 'another client can still log in to the account (no global account lock)');
+  const victimRow = await prisma.accountLockout.findUniqueOrThrow({ where: { scope_accountKey: { scope: 'login', accountKey: victim.email + '|client:203.0.113.7' } } });
+  assert(!!victimRow.lockedUntil && victimRow.lockedUntil.getTime() > Date.now(), 'lock row is scoped to attacker client');
+  assert(!(await prisma.accountLockout.findUnique({ where: { scope_accountKey: { scope: 'login', accountKey: victim.email } } })), 'no global account-key lock row created');
+
   // ---------- 2. lockout expires on its own; success clears the row ----------
   await prisma.accountLockout.update({ where: { id: lockedA.id }, data: { lockedUntil: new Date(Date.now() - 1000) } });
   const okA = await auth.login({ email: userA.email, password: pw });

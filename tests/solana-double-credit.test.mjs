@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 const read = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
 const env = read('src/config/env.ts');
 const networks = read('src/config/networks.ts');
+const chainMeta = read('src/utils/chainMeta.ts');
 const chain = read('src/services/chain.service.ts');
 const txHash = read('src/utils/txHash.ts');
 const escrow = read('src/services/escrow.service.ts');
@@ -45,8 +46,9 @@ test('no cross-network RPC fallback anywhere', () => {
 });
 
 test('genesis pinning refuses a devnet RPC verifying SOLANA (and vice versa)', () => {
-  assert.match(networks, new RegExp(MAINNET_GENESIS));
-  assert.match(networks, new RegExp(DEVNET_GENESIS));
+  assert.match(chainMeta, new RegExp(MAINNET_GENESIS));
+  assert.match(chainMeta, new RegExp(DEVNET_GENESIS));
+  assert.match(networks, /export \{ NETWORK_ASSETS, SOLANA_GENESIS_HASHES \}/);
   assert.match(chain, /await assertSolanaCluster\(rpc, network\)/);
   assert.match(chain, /actual !== expected/);
   const sol = chain.slice(chain.indexOf('private async verifySolana'), chain.indexOf('private async verifyBtc'));
@@ -64,7 +66,7 @@ test('sibling-network credit cannot mint twice', () => {
   assert.match(txHash, /solanaSiblingCreditKeys/);
   const svc = (escrow.match(/solanaCreditRecordedOnSiblingNetwork/g) ?? []).length;
   assert.ok(svc >= 2, 'creditTopUp + processVerifiedDeposit both guard');
-  assert.match(pool, /solanaCreditRecordedOnSiblingNetwork\(tx, a\.network, a\.txHash\)/, 'pool mint guards independently of its caller');
+  assert.match(pool, /solanaCreditRecordedOnSiblingNetwork\(tx, a\.network, a\.txHash, outIdx\)/, 'pool mint guards independently of its caller (per-output)');
 });
 
 test('claim owner lookup is bound to the claimed network', () => {

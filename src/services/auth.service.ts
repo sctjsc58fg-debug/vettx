@@ -9,7 +9,9 @@ import { isActivelyBanned } from '../middleware/auth.js';
 import { ConflictError, UnauthorizedError, ValidationError, ForbiddenError, NotFoundError } from '../utils/errors.js';
 import { env } from '../config/env.js';
 import type { RegisterInput, LoginInput, ResetPasswordInput, VerifyTotpInput } from '../validators/auth.js';
-import { accountLockout } from './accountLockout.service.js';
+import { accountLockout, loginLockoutKey } from './accountLockout.service.js';
+
+type LoginRequestInput = LoginInput & { clientIp?: string; clientKey?: string };
 
 /** Public (safe) user projection used by auth responses. */
 const publicUserSelect = {
@@ -102,10 +104,14 @@ export class AuthService {
     }
     return { message: 'If the account needs verification, a new link has been sent' };
   }
-  async login(input: LoginInput) {
-    // Per-account lockout keyed by canonical email. Nonexistent emails are
-    // counted the same way so a locked response is never an enumeration oracle.
-    const lockoutKey = input.email.trim().toLowerCase();
+  async login(input: LoginRequestInput) {
+    // Lockout keyed by canonical email AND requesting client (IP). Nonexistent
+    // emails are counted the same way so a locked response is never an
+    // enumeration oracle. Scoping to the client means an attacker's five wrong
+    // passwords only lock that attacker's client/account pair -- they can never
+    // lock an admin's or another user's account for everyone (DoS fixed).
+    const accountKey = input.email.trim().toLowerCase();
+    const lockoutKey = loginLockoutKey(accountKey, input.clientIp ?? input.clientKey);
     await accountLockout.assertNotLocked('login', lockoutKey);
 
     const user = await prisma.user.findFirst({
@@ -345,16 +351,7 @@ export class AuthService {
     const code = input.code.trim();
     // Recovery code path (contains '-' or is longer than a TOTP code).
     if (/^[0-9a-fA-F-]{8,}$/.test(code) && code.includes('-')) {
-      const hashed = hashToken(recoveryCodeHashInput(code));
-      const record = await prisma.totpRecoveryCode.findFirst({
-        where: { codeHash: hashed, userId: user.id, usedAt: null },
-      });
-      if (!record) return this.rejectTotpFailure(user.id);
-      const consumed = await prisma.totpRecoveryCode.updateMany({
-        where: { id: record.id, usedAt: null },
-        data: { usedAt: new Date() },
-      });
-      if (consumed.count === 0) return this.rejectTotpFailure(user.id);
+      if (!(await this.consumeRecoveryCode(user.id, code))) return this.rejectTotpFailure(user.id);
       await accountLockout.clear('totp', user.id);
       return this.issueTokens(user.id, user.email, user.role);
     }
@@ -428,16 +425,7 @@ export class AuthService {
   ): Promise<boolean> {
     const trimmed = code.trim();
     if (trimmed.includes('-') && /^[0-9a-fA-F-]{8,}$/.test(trimmed)) {
-      const hashed = hashToken(recoveryCodeHashInput(trimmed));
-      const record = await prisma.totpRecoveryCode.findFirst({
-        where: { codeHash: hashed, userId: user.id, usedAt: null },
-      });
-      if (!record) return false;
-      const consumed = await prisma.totpRecoveryCode.updateMany({
-        where: { id: record.id, usedAt: null },
-        data: { usedAt: new Date() },
-      });
-      return consumed.count > 0;
+      return this.consumeRecoveryCode(user.id, trimmed);
     }
     if (!user.totpSecretEnc) return false;
     const secret = decryptTotpSecret(user.totpSecretEnc);
@@ -448,6 +436,20 @@ export class AuthService {
       data: { totpLastStep: check.step },
     });
     return updated.count > 0;
+  }
+
+  /** Burn a single-use recovery code atomically; false when unknown or already used. */
+  private async consumeRecoveryCode(userId: string, code: string): Promise<boolean> {
+    const hashed = hashToken(recoveryCodeHashInput(code.trim()));
+    const record = await prisma.totpRecoveryCode.findFirst({
+      where: { codeHash: hashed, userId, usedAt: null },
+    });
+    if (!record) return false;
+    const consumed = await prisma.totpRecoveryCode.updateMany({
+      where: { id: record.id, usedAt: null },
+      data: { usedAt: new Date() },
+    });
+    return consumed.count > 0;
   }
 
   async getTwoFactorStatus(userId: string) {

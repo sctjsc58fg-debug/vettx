@@ -35,6 +35,44 @@ services:
       - /tmp
       - /var/run/postgresql
 
+  # One-shot database bootstrap + migration service. Runs with the Postgres
+  # admin credentials (POSTGRES_USER): applies prisma migrations, then creates
+  # the two least-privilege application roles via scripts/db-bootstrap.mjs:
+  #   APP_DB_USER    (api/worker) - business tables only; NO access to the
+  #                  signer's approval / spend-limit tables (read-only on
+  #                  SignerBroadcast for origin-guard lookups).
+  #   SIGNER_DB_USER (signer)     - read-only on business tables, full DML on
+  #                  its own SignerAuthorization / SignerDailySpend /
+  #                  SignerBroadcast tables.
+  # api/worker/signer depend on this completing and never receive the admin
+  # credentials, so a compromised API cannot forge signer approvals in the DB.
+  db-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    entrypoint: ["/usr/local/bin/docker-entrypoint.sh"]
+    command: ["true"]
+    environment:
+      NODE_ENV: production
+      DB_MIGRATION_MODE: migrate
+      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
+      APP_DB_USER: ${APP_DB_USER:-app_rw}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-app_local_dev_password}
+      SIGNER_DB_USER: ${SIGNER_DB_USER:-signer_app}
+      SIGNER_DB_PASSWORD: ${SIGNER_DB_PASSWORD:-signer_local_dev_password}
+      SEED_ON_START: ${SEED_ON_START:-false}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -65,7 +103,10 @@ services:
       PORT: 3000
       HOST: 0.0.0.0
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public&connection_limit=10&pool_timeout=20
+      # Least-privilege API role: no access to signer approval / spend-limit
+      # tables; schema is applied by the one-shot db-migrate service.
+      DATABASE_URL: postgresql://${APP_DB_USER:-app_rw}:${APP_DB_PASSWORD:-app_local_dev_password}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public&connection_limit=10&pool_timeout=20
+      DB_MIGRATION_MODE: skip
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set (>=64 random chars)}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set (>=64 random chars)}
       JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
@@ -162,7 +203,6 @@ services:
       XMR_DAEMON_RPC_URL: ${XMR_DAEMON_RPC_URL:-}
       XMR_WALLET_RPC_URL: ${XMR_WALLET_RPC_URL:-}
       BTC_NETWORK: ${BTC_NETWORK:-mainnet}
-      AUTO_RELEASE_DEFAULT: ${AUTO_RELEASE_DEFAULT:-false}
       PLATFORM_FEE_ADDRESSES_JSON: ${PLATFORM_FEE_ADDRESSES_JSON:-{"SEPOLIA":"0x52908400098527886E0F7030069857D2E4169EE7"}}
       MIXER_MIN_EPOCH_NOTES: ${MIXER_MIN_EPOCH_NOTES:-2}
       MIXER_MIN_DELAY_SEC: ${MIXER_MIN_DELAY_SEC:-60}
@@ -182,7 +222,6 @@ services:
       # fan out into thousands of notes/ledger rows.
       WITHDRAWAL_MAX_MIXED_PARTS: ${WITHDRAWAL_MAX_MIXED_PARTS:-50}
       TOTP_STEP_UP_REQUIRED: ${TOTP_STEP_UP_REQUIRED:-true}
-      AUTO_RELEASE_INTERVAL_SEC: ${AUTO_RELEASE_INTERVAL_SEC:-30}
       # Deposit watcher scaling: shard the watched-address set across replicas
       # (each replica owns the addresses whose sha256(network:address) % COUNT
       # == INDEX) and run scan ticks only on the shard leader (DB lease).
@@ -200,6 +239,7 @@ services:
       DISCUSSION_TTL_SEC: ${DISCUSSION_TTL_SEC:-604800}
       PROCESS_ROLE: ${PROCESS_ROLE:-api}
       JOB_QUEUE: ${JOB_QUEUE:-bullmq}
+      JOB_RETENTION_DAYS: ${JOB_RETENTION_DAYS:-30}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
       TOTP_STEP_UP_ON_RELEASE: ${TOTP_STEP_UP_ON_RELEASE:-true}
       EVM_MAX_FEE_GWEI: ${EVM_MAX_FEE_GWEI:-0}
@@ -241,6 +281,8 @@ services:
       ASSET_USD_PRICES_JSON: ${ASSET_USD_PRICES_JSON:-{\"BTC\":100000,\"ETH\":3000,\"USDT\":1,\"USDC\":1,\"SOL\":150,\"BNB\":600,\"XRP\":0.5,\"TRX\":0.1,\"XMR\":160}}
     depends_on:
       signer-cert-init:
+        condition: service_completed_successfully
+      db-migrate:
         condition: service_completed_successfully
       signer:
         condition: service_started
@@ -325,29 +367,29 @@ services:
       SIGNER_AUTH_TTL_SEC: ${SIGNER_AUTH_TTL_SEC:-60}
       SIGNER_APPROVAL_MAX_TTL_SEC: ${SIGNER_APPROVAL_MAX_TTL_SEC:-300}
       SIGNER_AUTO_APPROVE_DEFAULT: ${SIGNER_AUTO_APPROVE_DEFAULT:-}
-      SIGNER_AUTO_APPROVE_BTC: ${SIGNER_AUTO_APPROVE_BTC:-0.01}
-      SIGNER_AUTO_APPROVE_ETH: ${SIGNER_AUTO_APPROVE_ETH:-0.1}
-      SIGNER_AUTO_APPROVE_BNB: ${SIGNER_AUTO_APPROVE_BNB:-0.1}
-      SIGNER_AUTO_APPROVE_SOL: ${SIGNER_AUTO_APPROVE_SOL:-1}
-      SIGNER_AUTO_APPROVE_TRX: ${SIGNER_AUTO_APPROVE_TRX:-1000}
-      SIGNER_AUTO_APPROVE_XRP: ${SIGNER_AUTO_APPROVE_XRP:-1000}
-      SIGNER_AUTO_APPROVE_XMR: ${SIGNER_AUTO_APPROVE_XMR:-1}
+      SIGNER_AUTO_APPROVE_BTC: ${SIGNER_AUTO_APPROVE_BTC:-1}
+      SIGNER_AUTO_APPROVE_ETH: ${SIGNER_AUTO_APPROVE_ETH:-10}
+      SIGNER_AUTO_APPROVE_BNB: ${SIGNER_AUTO_APPROVE_BNB:-10}
+      SIGNER_AUTO_APPROVE_SOL: ${SIGNER_AUTO_APPROVE_SOL:-100}
+      SIGNER_AUTO_APPROVE_TRX: ${SIGNER_AUTO_APPROVE_TRX:-10000}
+      SIGNER_AUTO_APPROVE_XRP: ${SIGNER_AUTO_APPROVE_XRP:-10000}
+      SIGNER_AUTO_APPROVE_XMR: ${SIGNER_AUTO_APPROVE_XMR:-100}
       SIGNER_DAILY_MAX_DEFAULT: ${SIGNER_DAILY_MAX_DEFAULT:-}
-      SIGNER_DAILY_MAX_BTC: ${SIGNER_DAILY_MAX_BTC:-0.05}
-      SIGNER_DAILY_MAX_ETH: ${SIGNER_DAILY_MAX_ETH:-1}
-      SIGNER_DAILY_MAX_BNB: ${SIGNER_DAILY_MAX_BNB:-1}
-      SIGNER_DAILY_MAX_SOL: ${SIGNER_DAILY_MAX_SOL:-10}
-      SIGNER_DAILY_MAX_TRX: ${SIGNER_DAILY_MAX_TRX:-5000}
-      SIGNER_DAILY_MAX_XRP: ${SIGNER_DAILY_MAX_XRP:-5000}
-      SIGNER_DAILY_MAX_XMR: ${SIGNER_DAILY_MAX_XMR:-5}
+      SIGNER_DAILY_MAX_BTC: ${SIGNER_DAILY_MAX_BTC:-10}
+      SIGNER_DAILY_MAX_ETH: ${SIGNER_DAILY_MAX_ETH:-100}
+      SIGNER_DAILY_MAX_BNB: ${SIGNER_DAILY_MAX_BNB:-100}
+      SIGNER_DAILY_MAX_SOL: ${SIGNER_DAILY_MAX_SOL:-1000}
+      SIGNER_DAILY_MAX_TRX: ${SIGNER_DAILY_MAX_TRX:-100000}
+      SIGNER_DAILY_MAX_XRP: ${SIGNER_DAILY_MAX_XRP:-100000}
+      SIGNER_DAILY_MAX_XMR: ${SIGNER_DAILY_MAX_XMR:-1000}
       SIGNER_DAILY_USER_MAX_DEFAULT: ${SIGNER_DAILY_USER_MAX_DEFAULT:-}
-      SIGNER_DAILY_USER_MAX_BTC: ${SIGNER_DAILY_USER_MAX_BTC:-0.02}
-      SIGNER_DAILY_USER_MAX_ETH: ${SIGNER_DAILY_USER_MAX_ETH:-0.5}
-      SIGNER_DAILY_USER_MAX_BNB: ${SIGNER_DAILY_USER_MAX_BNB:-0.5}
-      SIGNER_DAILY_USER_MAX_SOL: ${SIGNER_DAILY_USER_MAX_SOL:-5}
-      SIGNER_DAILY_USER_MAX_TRX: ${SIGNER_DAILY_USER_MAX_TRX:-2000}
-      SIGNER_DAILY_USER_MAX_XRP: ${SIGNER_DAILY_USER_MAX_XRP:-2000}
-      SIGNER_DAILY_USER_MAX_XMR: ${SIGNER_DAILY_USER_MAX_XMR:-2}
+      SIGNER_DAILY_USER_MAX_BTC: ${SIGNER_DAILY_USER_MAX_BTC:-1}
+      SIGNER_DAILY_USER_MAX_ETH: ${SIGNER_DAILY_USER_MAX_ETH:-10}
+      SIGNER_DAILY_USER_MAX_BNB: ${SIGNER_DAILY_USER_MAX_BNB:-10}
+      SIGNER_DAILY_USER_MAX_SOL: ${SIGNER_DAILY_USER_MAX_SOL:-100}
+      SIGNER_DAILY_USER_MAX_TRX: ${SIGNER_DAILY_USER_MAX_TRX:-10000}
+      SIGNER_DAILY_USER_MAX_XRP: ${SIGNER_DAILY_USER_MAX_XRP:-10000}
+      SIGNER_DAILY_USER_MAX_XMR: ${SIGNER_DAILY_USER_MAX_XMR:-100}
       # --- Per-endpoint rate limits (per client identity, @fastify/rate-limit) ---
       # Each signer route has its own bucket so bursts on one endpoint don't
       # starve the others (e.g. status lookups vs. new send authorizations).
@@ -393,7 +435,11 @@ services:
       XMR_RPC_URL: ${XMR_RPC_URL:-}
       XMR_DAEMON_RPC_URL: ${XMR_DAEMON_RPC_URL:-}
       XMR_WALLET_RPC_URL: ${XMR_WALLET_RPC_URL:-}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
+      # Signer-only role: full DML on its own SignerAuthorization /
+      # SignerDailySpend / SignerBroadcast tables, read-only (SELECT) on
+      # business tables. It cannot modify withdrawals, orders or pool records.
+      DATABASE_URL: postgresql://${SIGNER_DB_USER:-signer_app}:${SIGNER_DB_PASSWORD:-signer_local_dev_password}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
+      SIGNER_DATABASE_URL: postgresql://${SIGNER_DB_USER:-signer_app}:${SIGNER_DB_PASSWORD:-signer_local_dev_password}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
@@ -454,6 +500,8 @@ services:
     depends_on:
       signer-cert-init:
         condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
 
@@ -471,7 +519,9 @@ services:
       NODE_ENV: production
       LOG_LEVEL: ${LOG_LEVEL:-info}
       PROCESS_ROLE: worker
-      DATABASE_URL: postgresql://${POSTGRES_USER:-marketplace}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public&connection_limit=10&pool_timeout=20
+      # Least-privilege API role (same as api); schema is applied by db-migrate.
+      DATABASE_URL: postgresql://${APP_DB_USER:-app_rw}:${APP_DB_PASSWORD:-app_local_dev_password}@db:5432/${POSTGRES_DB:-p2p_marketplace}?schema=public&connection_limit=10&pool_timeout=20
+      DB_MIGRATION_MODE: skip
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET must be set (>=64 random chars)}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set (>=64 random chars)}
       CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN must be set (comma-separated https origins)}
@@ -564,8 +614,6 @@ services:
       WATCHER_LEADER_ELECTION: ${WATCHER_LEADER_ELECTION:-true}
       WATCHER_LEADER_TTL_SEC: ${WATCHER_LEADER_TTL_SEC:-300}
       WATCHER_INSTANCE_ID: ${WATCHER_INSTANCE_ID:-}
-      AUTO_RELEASE_INTERVAL_SEC: ${AUTO_RELEASE_INTERVAL_SEC:-30}
-      AUTO_RELEASE_DEFAULT: ${AUTO_RELEASE_DEFAULT:-false}
       FIAT_EXPIRY_MINUTES: ${FIAT_EXPIRY_MINUTES:-1440}
       DEPOSIT_EXPIRY_MINUTES: ${DEPOSIT_EXPIRY_MINUTES:-1440}
       RECONCILE_INTERVAL_SEC: ${RECONCILE_INTERVAL_SEC:-300}
@@ -575,6 +623,7 @@ services:
       DISCUSSION_STORE: ${DISCUSSION_STORE:-redis}
       DISCUSSION_TTL_SEC: ${DISCUSSION_TTL_SEC:-604800}
       JOB_QUEUE: ${JOB_QUEUE:-bullmq}
+      JOB_RETENTION_DAYS: ${JOB_RETENTION_DAYS:-30}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
       EVM_MAX_FEE_GWEI: ${EVM_MAX_FEE_GWEI:-0}
       EVM_MAX_PRIORITY_GWEI: ${EVM_MAX_PRIORITY_GWEI:-0}
@@ -615,6 +664,8 @@ services:
       ASSET_USD_PRICES_JSON: ${ASSET_USD_PRICES_JSON:-{\"BTC\":100000,\"ETH\":3000,\"USDT\":1,\"USDC\":1,\"SOL\":150,\"BNB\":600,\"XRP\":0.5,\"TRX\":0.1,\"XMR\":160}}
     depends_on:
       signer-cert-init:
+        condition: service_completed_successfully
+      db-migrate:
         condition: service_completed_successfully
       signer:
         condition: service_started

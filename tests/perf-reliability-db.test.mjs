@@ -141,11 +141,13 @@ test('applyLedgerBalanceDeltaTx updates atomically, seeding missing rows from le
   assert.match(signed, /CREDIT_TYPE_NAMES\.has\(entryType\) \? amt : -amt/);
 });
 
-test('both ledger writers update the balance table in the same transaction', () => {
-  const escLedger = escrow.slice(escrow.indexOf('async function ledger(tx: any, args: any)'), escrow.indexOf('async function ledger(tx: any, args: any)') + 900);
-  assert.match(escLedger, /applyLedgerBalanceDeltaTx\(tx, \{[^}]*account: args\.account[^}]*ledgerSignedDeltaBigInt\(args\.type, args\.amount\)/s);
-  const poolLedger = pool.slice(pool.indexOf('async function ledgerTx(tx: any, a: any)'), pool.indexOf('async function ledgerTx(tx: any, a: any)') + 900);
-  assert.match(poolLedger, /applyLedgerBalanceDeltaTx\(tx, \{[^}]*account: a\.account[^}]*ledgerSignedDeltaBigInt\(a\.type, a\.amount\)/s);
+test('both ledger writers delegate to the shared same-transaction balance update', () => {
+  const escLedger = escrow.slice(escrow.indexOf('async function ledger(tx: any, args: any)'), escrow.indexOf('async function ledger(tx: any, args: any)') + 300);
+  assert.match(escLedger, /return writeLedgerEntryTx\(tx, args\);/);
+  const poolLedger = pool.slice(pool.indexOf('async function ledgerTx(tx: any, a: any)'), pool.indexOf('async function ledgerTx(tx: any, a: any)') + 300);
+  assert.match(poolLedger, /return writeLedgerEntryTx\(tx, a\);/);
+  const shared = ledger.slice(ledger.indexOf('export async function writeLedgerEntryTx'), ledger.indexOf('export async function writeLedgerEntryTx') + 1200);
+  assert.match(shared, /applyLedgerBalanceDeltaTx\(tx, \{[^}]*account: args\.account[^}]*ledgerSignedDeltaBigInt\(args\.type, args\.amount\)/s);
 });
 
 // ---------- (3) mixed-withdrawal cap + batching ----------

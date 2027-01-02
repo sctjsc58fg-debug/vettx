@@ -107,8 +107,9 @@ else
   note "fresh fund: $(lastcode) $(cat $(last))"
   [ "$(lastcode)" = "201" ] && pass "fresh-key fund succeeded" || fail "fresh-key fund failed"
   BAL3=$(balance_of "$T1")
-  # 20 - (10 denomination + 0.3 explicit pool network fee) = 9.7
-  case "$BAL3" in 9.7|9.70|9.700) pass "fresh fund debited exactly once incl. fee (balance $BAL3)" ;; *) fail "fresh fund balance $BAL3 (expected 9.7)" ;; esac
+  # 20 - (10 denomination + 0.3 explicit pool network fee + 1 TRX sweep gas
+  # reserve from GAS_RESERVE_TRX) = 8.7. With the reserve disabled it is 9.7.
+  case "$BAL3" in 8.7|8.70|8.700) pass "fresh fund debited once incl. fee + sweep gas reserve (balance $BAL3)" ;; 9.7|9.70|9.700) pass "fresh fund debited once incl. fee, gas reserve disabled (balance $BAL3)" ;; *) fail "fresh fund balance $BAL3 (expected 8.7 with gas reserve, 9.7 without)" ;; esac
   api_get /api/escrow/wallet/pool/notes "$T1" >/dev/null
   grep -q '"denomination"' "$(last)" && pass "fresh fund produced spendable note" || fail "fresh fund produced no note: $(cat $(last))"
 fi

@@ -19,11 +19,9 @@
  * correlationId can never be reused for a different amount/destination.
  */
 import { createHash } from 'node:crypto';
-import { PrismaClient } from '@prisma/client';
 import type { Network } from '@prisma/client';
 import { normalizeTxHash } from '../utils/txHash.js';
-
-const prisma = new PrismaClient({ log: ['error'] });
+import { signerDb as prisma } from './db.js';
 
 /** How long a CLAIMED row blocks re-broadcast before a retry may reclaim it. */
 const CLAIM_TTL_MS = 10 * 60 * 1000;
